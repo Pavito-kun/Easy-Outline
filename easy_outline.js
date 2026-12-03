@@ -1,4 +1,4 @@
-// Easy Outline 1.1.1 — Por Pavito — MIT — Archivo instalable. Generado con npm run build.
+// Easy Outline 1.2.1 — Por Pavito — MIT — Archivo instalable. Generado con npm run build.
 (function () {
 'use strict';
 /* Original implementation. Pure geometry: no Blockbench or DOM dependencies. */
@@ -13,8 +13,9 @@ function createOutlineEngine() {
     {axis: 2, sign: 1, face: 'north', original: 'south'}
   ];
   const round = n => Math.round(n * 1e8) / 1e8;
-  function bounds(source, thickness) {
+  function bounds(source, thickness, sides = []) {
     const lo = [], hi = [];
+    const padding = side => !sides.length || sides.includes(side) ? thickness : 0;
     for (let a = 0; a < 3; a++) {
       const f = source.from[a], t = source.to[a];
       const stretch = source.stretch?.[a] ?? 1;
@@ -24,8 +25,8 @@ function createOutlineEngine() {
       const center = (f + t) / 2;
       const half = ((t - f) / 2 + (source.inflate || 0)) * stretch;
       if (half < 0) throw new Error('Un cubo tiene una inflación que invierte su volumen.');
-      lo[a] = round(center - half - thickness);
-      hi[a] = round(center + half + thickness);
+      lo[a] = round(center - half - padding(DIRECTIONS[2 * a].original));
+      hi[a] = round(center + half + padding(DIRECTIONS[2 * a + 1].original));
     }
     return {lo, hi};
   }
@@ -44,8 +45,14 @@ function createOutlineEngine() {
       [x0, rect[1], x1, y0], [x0, y1, x1, rect[3]]
     ].filter(r => r[2] - r[0] > EPS && r[3] - r[1] > EPS);
   }
-  function overlap(a, b) {
-    return a.lo.every((v, i) => Math.min(a.hi[i], b.hi[i]) - Math.max(v, b.lo[i]) > EPS);
+  function shareSurface(a, b) {
+    let overlappingAxes = 0;
+    for (let axis = 0; axis < 3; axis++) {
+      const span = Math.min(a.hi[axis], b.hi[axis]) - Math.max(a.lo[axis], b.lo[axis]);
+      if (span < -EPS) return false;
+      if (span > EPS) overlappingAxes++;
+    }
+    return overlappingAxes >= 2;
   }
   function plan(sources, options = {}) {
     const thickness = Number(options.thickness ?? 0.25);
@@ -54,7 +61,7 @@ function createOutlineEngine() {
     }
     if (!sources.length) throw new Error('No hay cubos para crear el contorno.');
     if (sources.length > 1000) throw new Error('Selecciona un máximo de 1000 cubos por operación.');
-    const boxes = sources.map((s, i) => ({...bounds(s, thickness), source: s, index: i,
+    const boxes = sources.map((s, i) => ({...bounds(s, thickness, options.sides), source: s, index: i,
       key: transformKey(s), closed: !s.faces || DIRECTIONS.every(d => s.faces[d.original] !== false)}));
     const output = [];
     let clippedFaces = 0;
@@ -65,7 +72,7 @@ function createOutlineEngine() {
     }
     for (const box of boxes) {
       const peers = options.clean !== false && box.closed
-        ? groups.get(box.key).filter(b => b !== box && b.closed && overlap(box, b)) : [];
+        ? groups.get(box.key).filter(b => b !== box && b.closed && shareSurface(box, b)) : [];
       const active = DIRECTIONS.filter(d => box.source.faces?.[d.original] !== false);
       if (!peers.length) {
         output.push({source: box.source.id, from: box.hi.slice(), to: box.lo.slice(), faces: active.map(d => d.face)});
@@ -78,7 +85,8 @@ function createOutlineEngine() {
           for (const peer of peers) {
             // A coplanar duplicate belongs to the first source only. The other
             // boundary must cover the outward side, not merely touch from inside.
-            const inside = peer.lo[d.axis] < p - EPS && peer.hi[d.axis] > p + EPS;
+            const inside = d.sign > 0 ? peer.lo[d.axis] <= p + EPS && peer.hi[d.axis] > p + EPS
+              : peer.hi[d.axis] >= p - EPS && peer.lo[d.axis] < p - EPS;
             const coplanar = Math.abs((d.sign > 0 ? peer.hi[d.axis] : peer.lo[d.axis]) - p) < EPS;
             if (!inside && !(coplanar && peer.index < box.index)) continue;
             rects = rects.flatMap(r => subtract(r, [peer.lo[u], peer.lo[v], peer.hi[u], peer.hi[v]]));
@@ -175,7 +183,9 @@ const actions = [], properties = [];
 let style, dialog, preview, previewTimer;
 let hiddenMeshes = [];
 let sessionOptions = {preset: 'normal', thickness: 0.25, color: '#ffffff', colorMode: 'solid',
-  gradientTop: '#ffffff', gradientBottom: '#398dff', clean: false, embedTexture: true};
+  gradientTop: '#ffffff', gradientBottom: '#398dff', clean: false, embedTexture: true, sides: []};
+const sideLabels = {west: 'Oeste (−X)', east: 'Este (+X)', down: 'Abajo (−Y)', up: 'Arriba (+Y)',
+  north: 'Norte (−Z)', south: 'Sur (+Z)'};
 const presets = {fine: 0.10, normal: 0.25, bold: 0.5};
 const supported = () => !!Project && ['bedrock', 'bedrock_block', 'java_block', 'free'].includes(Format.id);
 const isOutline = cube => cube[META]?.kind === 'outline';
@@ -238,6 +248,7 @@ function getOptions(data) {
     throw new Error('El degradado necesita dos colores HEX válidos de seis dígitos.');
   }
   return {scope: data.scope === 'selection' ? 'selection' : 'all',
+    sides: Object.keys(sideLabels).filter(side => Array.isArray(data.sides) && data.sides.includes(side)),
     color: /^#[0-9a-f]{6}$/i.test(color || '') ? color.toLowerCase() : '#ffffff',
     embedTexture: data.embedTexture !== false, targetTexture: data.targetTexture || null,
     colorMode, gradientTop: (gradientTop || '#ffffff').toLowerCase(), gradientBottom: (gradientBottom || '#398dff').toLowerCase(),
@@ -318,15 +329,12 @@ function schedulePreview(data, view) {
     try {
       const result = data.preview ? showPreview(data) : (clearPreview(), prepare(data));
       view.problem = '';
-      view.count = result.sources.length;
       view.pieces = result.plan.pieces.length;
-      view.faces = result.plan.pieces.reduce((sum, piece) => sum + piece.faces.length, 0);
-      view.cleaned = result.plan.clippedFaces;
       view.previewPaused = !!result.pausedPreview;
     } catch (e) {
       clearPreview();
       view.problem = e.message;
-      view.count = 0; view.pieces = 0; view.faces = 0; view.cleaned = 0;
+      view.pieces = 0;
     }
   }, 120);
 }
@@ -882,11 +890,11 @@ function help() {
     lines: [
       '1. Abre un modelo Generic Model, Bedrock Entity, Bedrock Block o Java Block/Item con su textura.',
       '2. Ve a Tools / Objetos → Easy Outline. Elige Nieve, Tinta, Dorado o un color personalizado.',
-      '3. Para un degradado, activa Degradado y elige los colores de arriba y abajo. Ajusta el grosor y pulsa Aplicar.',
+      '3. Para un degradado, activa Degradado y elige los colores de arriba y abajo. En Dirección, elige hacia qué lados crecerá el borde. Ajusta el grosor y pulsa Aplicar.',
       'Cada vez que abres Easy Outline se propone un contorno nuevo. Para modificar uno existente, elígelo en Contorno. También puedes quitar ese contorno desde Opciones adicionales. Ctrl+Z deshace la operación.',
       'El modo Ligero crea una pieza por cubo original. Puedes elegirlo al editar un contorno para reducir su número de piezas.',
       'El modo Uniones limpias recorta superficies interiores entre cubos alineados del mismo hueso y puede crear más piezas. No une huesos independientes ni rotaciones distintas. El borde sigue el volumen del cubo, no los píxeles transparentes de su textura.',
-      'El contador muestra piezas, caras y triángulos añadidos. Menos piezas no siempre significa menos caras: el rendimiento también depende de lo que se dibuja, el material y cuántos modelos hay en pantalla. No se estiman FPS.',
+      'Junto a Vista previa aparece el número de piezas que se crearán.',
       'Elige la textura de destino para integrar el contorno. En Generic Model y Java puedes desactivar la integración para usar una textura independiente. En Bedrock puedes elegir entre aprovechar el espacio libre del atlas y añadir una franja.',
       'Guarda el proyecto .bbmodel para conservar los controles de actualización. Exporta el modelo junto con sus texturas.',
       'Tools / Objetos → Easy Outline: exportar modelo + texturas reúne los recursos en un ZIP. En Generic Model incluye el .bbmodel y los PNG; es un paquete de recursos, no un addon instalable.',
@@ -922,15 +930,14 @@ function openDialog() {
   const target = textures.find(t => t === Texture.selected) || textures.find(t => t.uuid === initial.targetTexture) || textures[0];
   initial.targetTexture = target?.uuid || null;
   let draft = initial;
-  const isBedrock = Format.id === 'bedrock' || Format.id === 'bedrock_block';
-  dialog = new Dialog({id: 'easy_outline_dialog', title: 'Easy Outline', width: 620, darken: false,
+  dialog = new Dialog({id: 'easy_outline_dialog', title: 'Easy Outline', width: 440, darken: false,
     cancel_on_click_outside: false,
     buttons: ['Aplicar', 'Cancelar'],
     component: {
       data() { return {options: {...initial}, batches: [...batches.values()].map(({id, label}) => ({id, label})),
-        count: 0, pieces: 0, faces: 0, cleaned: 0, problem: '', previewPaused: false,
-        sharedAtlas: !!sharedAtlas(), textures: textures.map(t => ({id: t.uuid, name: t.name})),
-        bedrock: isBedrock, bedrockEntity: Format.id === 'bedrock', generic: Format.id === 'free', showAdvanced: false, swatches: [
+        pieces: 0, problem: '', previewPaused: false,
+        sideLabels, sharedAtlas: !!sharedAtlas(), textures: textures.map(t => ({id: t.uuid, name: t.name})),
+        swatches: [
           {label: 'Nieve', color: '#ffffff'}, {label: 'Tinta', color: '#171923'},
           {label: 'Dorado', color: '#967342'}, {label: 'Menta', color: '#66e3c4'},
           {label: 'Rosa', color: '#ec8cdb'}]}; },
@@ -940,8 +947,13 @@ function openDialog() {
         chooseBatch(id) {
           if (!this.options.editBatch) draft = {...this.options};
           const saved = batches.get(id)?.options;
-          this.options = saved ? {...initial, ...saved, editBatch: id, preview: this.options.preview} : {...draft};
+          this.options = saved ? {...initial, ...saved, sides: saved.sides || [], editBatch: id, preview: this.options.preview} : {...draft};
           if (!textures.some(t => t.uuid === this.options.targetTexture)) this.options.targetTexture = target?.uuid || null;
+        },
+        toggleSide(side) {
+          const current = this.options.sides;
+          const next = current.includes(side) ? current.filter(value => value !== side) : [...current, side];
+          this.options.sides = next.length === Object.keys(sideLabels).length ? [] : next;
         },
         preset(name) { this.options.preset = name; this.options.thickness = presets[name]; },
         custom() { this.options.preset = 'custom'; },
@@ -956,50 +968,71 @@ function openDialog() {
         help() { help(); }
       },
       template: `<div class="eo-ui">
-        <header class="eo-hero"><div class="eo-brand"><i class="material-icons">border_outer</i></div><h2>Easy Outline</h2></header>
-        <div class="eo-scope" v-if="batches.length"><label for="eo-batch">Contorno</label>
-          <select id="eo-batch" :value="options.editBatch" @change="chooseBatch($event.target.value)"><option value="">Crear otro contorno</option>
-            <option v-for="b in batches" :key="b.id" :value="b.id">{{b.label}}</option></select></div>
-        <div class="eo-scope" v-if="!options.editBatch"><label for="eo-scope"><i class="material-icons">center_focus_strong</i> Aplicar a</label><select id="eo-scope" v-model="options.scope">
-          <option value="all">Todo el modelo visible</option><option value="selection">Selección actual</option></select></div>
-        <section class="eo-panel"><div class="eo-heading"><i class="material-icons">palette</i><div><h3>1. Color del contorno</h3><p>Elige un color para el modo sólido.</p></div></div>
-          <div class="eo-color-layout" :class="{inactive: options.colorMode === 'gradient'}"><div class="eo-colors"><button v-for="s in swatches" :key="s.color" class="eo-swatch" :class="{active: options.colorMode !== 'gradient' && options.color.toLowerCase() === s.color}"
-            :aria-pressed="options.colorMode !== 'gradient' && options.color.toLowerCase() === s.color" @click="options.color = s.color"><span :style="{background: s.color}"></span>{{s.label}}</button>
-            <label class="eo-custom" title="Elegir otro color"><input type="color" aria-label="Color personalizado" v-model="options.color"><span>Otro</span></label></div>
-            <div class="eo-color-editor"><label for="eo-hex">Color personalizado</label><div class="eo-color-editor-row"><div class="eo-color-preview" :style="{background: options.color}"><input type="color" aria-label="Seleccionar color" v-model="options.color"></div>
-              <input id="eo-hex" type="text" maxlength="7" v-model="options.color" spellcheck="false" aria-label="Código HEX"></div></div></div></section>
-        <section class="eo-panel"><div class="eo-heading"><i class="material-icons">gradient</i><div><h3>2. Degradado</h3><p>Combina dos colores de arriba hacia abajo.</p></div></div>
-          <div class="eo-presets eo-color-modes"><button :class="{active: options.colorMode !== 'gradient'}" :aria-pressed="options.colorMode !== 'gradient'" @click="options.colorMode = 'solid'">Color sólido</button>
-            <button :class="{active: options.colorMode === 'gradient'}" :aria-pressed="options.colorMode === 'gradient'" @click="options.colorMode = 'gradient'">Degradado</button></div>
-          <div class="eo-gradient-settings" v-if="options.colorMode === 'gradient'"><div class="eo-gradient-preview" :style="{background: 'linear-gradient(180deg, ' + options.gradientTop + ', ' + options.gradientBottom + ')'}" aria-label="Vista del degradado"></div>
-            <label>Arriba<div><input type="color" aria-label="Color superior del degradado" v-model="options.gradientTop"><input type="text" maxlength="7" aria-label="HEX superior" v-model="options.gradientTop" spellcheck="false"></div></label>
-            <button class="eo-swap" title="Intercambiar colores" aria-label="Intercambiar colores" @click="swapGradient"><i class="material-icons">swap_vert</i></button>
-            <label>Abajo<div><input type="color" aria-label="Color inferior del degradado" v-model="options.gradientBottom"><input type="text" maxlength="7" aria-label="HEX inferior" v-model="options.gradientBottom" spellcheck="false"></div></label></div></section>
-        <section class="eo-panel"><label class="eo-preview"><input type="checkbox" v-model="options.embedTexture">{{sharedAtlas ? 'Usar espacio libre en la textura de Bedrock' : 'Integrar el contorno en una textura existente'}}</label>
-          <div class="eo-scope eo-target" v-if="options.embedTexture && !sharedAtlas && textures.length"><label for="eo-target">Textura de destino</label>
-            <select id="eo-target" v-model="options.targetTexture"><option v-for="t in textures" :key="t.id" :value="t.id">{{t.name}}</option></select></div>
-          <p class="eo-format-note" v-if="sharedAtlas">El modelo y sus variantes comparten el atlas. Al desactivar esta opción, los colores nuevos se añaden en una franja al pie.</p>
-          <p class="eo-format-note" v-else-if="options.embedTexture && !textures.length">Al crear el contorno sin una textura de destino, se generará una textura independiente.</p></section>
-        <section class="eo-panel"><div class="eo-heading"><i class="material-icons">tune</i><div><h3>3. Grosor del contorno</h3><p>Ajusta el grosor del borde según tu estilo.</p></div></div>
-          <div class="eo-slider"><input type="range" min="0.025" max="1.5" step="0.025" v-model.number="options.thickness" @input="custom" aria-label="Grosor del contorno"><output>{{Number(options.thickness).toFixed(3)}} u</output></div>
-          <div class="eo-presets eo-thickness"><button :class="{active: options.preset === 'fine'}" @click="preset('fine')">Fino <small>Discreto</small></button>
-            <button :class="{active: options.preset === 'normal'}" @click="preset('normal')">Normal <small>Equilibrado</small></button>
-            <button :class="{active: options.preset === 'bold'}" @click="preset('bold')">Grueso <small>Estilo sticker</small></button></div></section>
-        <section class="eo-panel"><div class="eo-heading"><i class="material-icons">view_in_ar</i><div><h3>4. Optimización de piezas</h3><p>Controla la cantidad de piezas del contorno.</p></div></div>
-          <div class="eo-presets eo-modes"><button :class="{active: !options.clean}" :aria-pressed="!options.clean" @click="options.clean = false"><i class="material-icons">eco</i>Ligero<small>Menos piezas<br>Más rendimiento</small></button>
-            <button :class="{active: options.clean}" :aria-pressed="options.clean" @click="options.clean = true"><i class="material-icons">grid_view</i>Uniones limpias<small>Más piezas<br>Menos líneas interiores</small></button></div>
-          <p class="eo-note"><i class="material-icons">info_outline</i>{{options.clean ? 'Recorta superficies interiores entre cubos compatibles. Puede generar muchas piezas.' : 'Una pieza por cubo original. Pueden aparecer líneas interiores en las uniones.'}}</p></section>
-        <p class="eo-problem" v-if="problem" role="alert"><i class="material-icons">info</i>{{problem}}</p>
-        <p class="eo-format-note" v-else-if="previewPaused">Vista previa pausada por el tamaño del modelo. Puedes crear el contorno igualmente.</p>
-        <div class="eo-bottom"><label class="eo-preview"><input type="checkbox" v-model="options.preview"><span>Vista previa en el modelo</span></label>
-          <button class="eo-disclosure" :aria-expanded="showAdvanced" @click="showAdvanced = !showAdvanced"><i class="material-icons">settings</i>Opciones adicionales<i class="material-icons">{{showAdvanced ? 'expand_less' : 'expand_more'}}</i></button></div>
-        <div class="eo-advanced" v-if="showAdvanced"><label>Grosor exacto <input type="number" min="0.005" max="8" step="0.005" v-model.number="options.thickness" @input="custom"></label>
-          <button @click="help">Cómo funciona</button><button v-if="options.editBatch" @click="remove">Quitar este contorno</button></div>
-        <p class="eo-format-note" v-if="bedrockEntity">Para verlo en Minecraft, usa «Easy Outline: exportar entidad Bedrock» después de crear.</p>
-        <p class="eo-format-note" v-else-if="bedrock">Bedrock Block: el material del bloque debe descartar las caras traseras.</p>
-        <p class="eo-format-note" v-else-if="generic">Generic Model: guarda el .bbmodel; puedes exportar una copia con sus PNG.</p>
-        <p class="eo-format-note" v-else>Java Block/Item: exporta el modelo junto con sus texturas.</p>
-        <p class="eo-credit">Por Pavito</p>
+        <div class="eo-row" v-if="batches.length">
+          <label for="eo-batch">Contorno</label>
+          <select id="eo-batch" :value="options.editBatch" @change="chooseBatch($event.target.value)">
+            <option value="">Crear otro contorno</option><option v-for="b in batches" :key="b.id" :value="b.id">{{b.label}}</option>
+          </select>
+        </div>
+        <div class="eo-row" v-if="!options.editBatch">
+          <label for="eo-scope">Aplicar a</label>
+          <select id="eo-scope" v-model="options.scope"><option value="all">Todo el modelo visible</option><option value="selection">Selección actual</option></select>
+        </div>
+
+        <section class="eo-section" aria-labelledby="eo-color">
+          <div class="eo-line"><h3 id="eo-color">Color</h3>
+            <div class="eo-segments"><button :aria-pressed="options.colorMode === 'solid'" @click="options.colorMode = 'solid'">Sólido</button>
+              <button :aria-pressed="options.colorMode === 'gradient'" @click="options.colorMode = 'gradient'">Degradado</button></div>
+          </div>
+          <div class="eo-line eo-palette" v-if="options.colorMode === 'solid'">
+            <div class="eo-swatches"><button v-for="s in swatches" :key="s.color" :style="{'--swatch': s.color}"
+              :title="s.label" :aria-label="s.label" :aria-pressed="options.color.toLowerCase() === s.color" @click="options.color = s.color"></button></div>
+            <div class="eo-picker"><input type="color" aria-label="Color personalizado" v-model="options.color">
+              <input id="eo-hex" type="text" aria-label="Código HEX" maxlength="7" spellcheck="false" v-model="options.color"></div>
+          </div>
+          <div v-else class="eo-gradient">
+            <span class="eo-ramp" :style="{background: 'linear-gradient(to bottom,' + options.gradientTop + ',' + options.gradientBottom + ')'}" aria-hidden="true"></span>
+            <label for="eo-top">Arriba</label><div class="eo-picker"><input type="color" aria-label="Color superior" v-model="options.gradientTop">
+              <input id="eo-top" type="text" maxlength="7" spellcheck="false" v-model="options.gradientTop"></div>
+            <button class="eo-swap" title="Intercambiar colores" aria-label="Intercambiar colores" @click="swapGradient"><i class="material-icons" aria-hidden="true">swap_vert</i></button>
+            <label for="eo-bottom">Abajo</label><div class="eo-picker"><input type="color" aria-label="Color inferior" v-model="options.gradientBottom">
+              <input id="eo-bottom" type="text" maxlength="7" spellcheck="false" v-model="options.gradientBottom"></div>
+          </div>
+        </section>
+
+        <section class="eo-section" aria-labelledby="eo-thickness">
+          <div class="eo-line"><h3 id="eo-thickness">Grosor</h3>
+            <div class="eo-measure"><input type="number" aria-label="Grosor exacto" min="0.005" max="8" step="0.005" v-model.number="options.thickness" @input="custom"><span>u</span></div>
+          </div>
+          <input class="eo-range" type="range" aria-label="Grosor del contorno" min="0.025" max="1.5" step="0.025" v-model.number="options.thickness" @input="custom">
+          <div class="eo-segments eo-presets"><button :aria-pressed="options.preset === 'fine'" @click="preset('fine')">Fino</button>
+            <button :aria-pressed="options.preset === 'normal'" @click="preset('normal')">Normal</button>
+            <button :aria-pressed="options.preset === 'bold'" @click="preset('bold')">Grueso</button></div>
+        </section>
+
+        <details class="eo-details eo-directions">
+          <summary>Dirección <span>{{options.sides.length ? options.sides.map(s => sideLabels[s]).join(', ') : 'Todas'}}</span></summary>
+          <div class="eo-sides"><button :aria-pressed="!options.sides.length" @click="options.sides = []">Todas</button>
+            <button v-for="(label, side) in sideLabels" :key="side" :aria-pressed="options.sides.includes(side)" @click="toggleSide(side)">{{label}}</button></div>
+          <p class="eo-hint">Puedes combinar lados. Los ejes giran con cada cubo.</p>
+        </details>
+        <details class="eo-details"><summary>Opciones adicionales</summary>
+          <div class="eo-advanced">
+            <label class="eo-check"><input type="checkbox" v-model="options.embedTexture">{{sharedAtlas ? 'Usar espacio libre en la textura de Bedrock' : 'Integrar el contorno en una textura existente'}}</label>
+            <div class="eo-row" v-if="options.embedTexture && !sharedAtlas && textures.length"><label for="eo-target">Textura de destino</label>
+              <select id="eo-target" v-model="options.targetTexture"><option v-for="t in textures" :key="t.id" :value="t.id">{{t.name}}</option></select></div>
+            <p class="eo-hint" v-if="sharedAtlas && !options.embedTexture">Los colores nuevos se añadirán al pie del atlas.</p>
+            <p class="eo-hint" v-else-if="options.embedTexture && !textures.length">Se creará una textura para el contorno.</p>
+            <div class="eo-row"><label for="eo-geometry">Geometría</label>
+              <select id="eo-geometry" v-model="options.clean"><option :value="false">Ligero</option><option :value="true">Uniones limpias</option></select></div>
+            <p class="eo-hint">{{options.clean ? 'Recorta las caras interiores entre cubos. Puede generar más piezas.' : 'Genera una pieza por cubo.'}}</p>
+            <div class="eo-line"><button @click="help">Ayuda</button><button v-if="options.editBatch" @click="remove">Quitar este contorno</button></div>
+          </div>
+        </details>
+        <div class="eo-line eo-preview"><label class="eo-check"><input type="checkbox" v-model="options.preview">Vista previa</label>
+          <span v-if="!problem && pieces">{{pieces}} {{pieces === 1 ? 'pieza' : 'piezas'}}</span></div>
+        <p class="eo-problem" v-if="problem" role="alert">{{problem}}</p>
+        <p class="eo-hint" v-else-if="previewPaused">Vista previa pausada por el tamaño del modelo. Puedes aplicar el contorno.</p>
       </div>`
     },
     onConfirm() {
@@ -1023,50 +1056,69 @@ function openDialog() {
   }
 }
 Plugin.register(ID, {
-  title: 'Easy Outline', author: 'Pavito', icon: 'icon.png', version: '1.1.1',
+  title: 'Easy Outline', author: 'Pavito', icon: 'icon.png', version: '1.2.1',
   description: 'Contornos automáticos con color sólido o degradado para Minecraft.',
   tags: ['Minecraft: Bedrock Edition', 'Minecraft: Java Edition'], variant: 'both', min_version: '5.0.0',
   onload() {
     properties.push(new Property(Cube, 'object', META, {default: {}, exposed: false}));
     properties.push(new Property(Texture, 'object', META, {default: {}, exposed: false}));
     style = Blockbench.addCSS(`
-      #easy_outline_dialog{box-sizing:border-box;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);border:1px solid #67e7f8a8;border-radius:22px;background:radial-gradient(circle at 85% 0%,#175c85a8,transparent 38%),radial-gradient(circle at 0% 56%,#0d53617c,transparent 49%),linear-gradient(145deg,#081824f5,#102b41ed 57%,#071827f7);color:#f3f7ff;box-shadow:0 0 0 3px #34e9f61c,0 0 28px #00eaf05a,0 22px 55px #000b;backdrop-filter:blur(24px) saturate(140%);overflow:hidden}
-      #easy_outline_dialog .dialog_handle{height:38px;background:linear-gradient(90deg,#102b3be8,#1a4564a3);border-bottom:1px solid #83d8ef51;color:#eaf9ff;box-shadow:none}
-      #easy_outline_dialog .dialog_handle .dialog_title{font-weight:700}
-      #easy_outline_dialog .dialog_close_button{color:#e8faff}
-      #easy_outline_dialog .dialog_content{padding:0;margin:0;overflow-y:auto;overflow-x:hidden;max-height:calc(100vh - 140px);scrollbar-color:#63dce3a0 transparent}
-      #easy_outline_dialog .dialog_bar.button_bar{margin:0;padding:12px 20px 16px;gap:10px;background:linear-gradient(180deg,#0d2639a8,#102e43ef);border-top:1px solid #8fdef64a}
-      #easy_outline_dialog .dialog_bar.button_bar button{min-height:40px;padding:7px 18px;border-radius:11px;border:1px solid #8fdcf38c;background:linear-gradient(155deg,#203d59,#10283d);color:#f4faff;box-shadow:inset 0 1px #ffffff3d,0 4px 12px #0004;font-size:13px;font-weight:700}
-      #easy_outline_dialog .dialog_bar.button_bar button.confirm_btn{background:linear-gradient(120deg,#b9fff7,#2cead8 70%,#54dafe);border-color:#d4fffc;color:#04232c;box-shadow:0 0 16px #22f0d891,inset 0 1px #fff;font-weight:800}
-      #easy_outline_dialog .dialog_bar.button_bar button:hover{filter:brightness(1.13)}
-      .eo-ui{box-sizing:border-box;padding:22px 20px 8px;color:#f0f6ff;font-size:13px;line-height:1.35}
-      .eo-ui *, .eo-ui *:before, .eo-ui *:after{box-sizing:border-box}
-      .eo-ui button{cursor:pointer;height:auto;line-height:normal;min-width:0;font-family:inherit}
-      .eo-hero{display:flex;gap:15px;align-items:center;height:auto;min-height:64px;margin:0 0 16px;overflow:visible;white-space:normal;background:none}
-      .eo-hero>*{height:auto}
-      .eo-brand{width:58px;height:58px;flex:0 0 auto;display:grid;place-items:center;border-radius:16px;color:#56fff1;background:linear-gradient(140deg,#073b45,#071b2f);border:1px solid #82fff6;box-shadow:0 0 15px #08ffe9b6,inset 0 0 15px #22fbdd59}
-      .eo-brand i{font-size:34px}.eo-hero h2{margin:0;color:#f7fbff;font-size:29px;line-height:1.02;letter-spacing:-.6px;text-shadow:0 2px 14px #001a33}
-      .eo-scope{display:flex;align-items:center;gap:12px;padding:9px 12px;margin-bottom:13px;border:1px solid #7bd3ed73;border-radius:12px;background:#0c2a3ab8;box-shadow:inset 0 1px #ffffff22}.eo-scope label{display:flex;align-items:center;gap:6px;white-space:nowrap;color:#d8effb;font-size:11px;font-weight:700}.eo-scope i{font-size:17px;color:#57eadd}.eo-scope select{min-width:0;flex:1;background:#0a2034;border:1px solid #83cde57c;border-radius:8px;color:#f3f9ff;padding:6px 9px;outline-color:#5affea}
-      .eo-scope.eo-target{margin:9px 0 0}
-      .eo-panel{padding:14px 16px;margin:0 0 12px;border:1px solid #88def0a8;border-radius:16px;background:linear-gradient(135deg,#0a2534bc,#1946688c 62%,#0b253bb8);box-shadow:inset 0 1px #ffffff3d,0 10px 22px #00111b30}
-      .eo-heading{display:flex;align-items:center;gap:12px;margin-bottom:12px}.eo-heading>i{flex:0 0 30px;color:#4cf6e7;font-size:27px;filter:drop-shadow(0 0 6px #23ffe58c)}.eo-heading h3{margin:0;font-size:17px;line-height:1.15;color:#f3f7ff}.eo-heading p{margin:3px 0 0;color:#d3e9f5;font-size:11px}
-      .eo-color-layout{display:grid;grid-template-columns:minmax(0,1fr) 176px;gap:10px}.eo-colors{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:4px;padding:5px;border:1px solid #69b5d054;border-radius:12px;background:#061d3090}
-      .eo-color-layout.inactive{opacity:.55;pointer-events:none}
-      .eo-swatch,.eo-custom{min-width:0;min-height:68px;padding:7px 2px;border:1px solid transparent;border-radius:10px;background:transparent;color:#f1f7ff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;font-size:10px;text-align:center}
-      .eo-swatch>span{display:block;width:29px;height:29px;flex:0 0 auto;border:1px solid #e7ffffad;border-radius:50%;box-shadow:inset 0 1px 2px #0005,0 2px 7px #0007}.eo-custom input{width:29px;height:29px;padding:0;border:0;border-radius:50%;overflow:hidden;cursor:pointer;background:conic-gradient(red,yellow,lime,cyan,blue,magenta,red)}
-      .eo-ui button.active{border-color:#62fff0;color:#fff;background:linear-gradient(155deg,#0b655e90,#103d54a6);box-shadow:0 0 0 1px #8dfff178,0 0 15px #0bf7df7a,inset 0 1px #d5fffb7a}
-      .eo-color-editor{min-width:0;padding:10px;border:1px solid #83d4ee7a;border-radius:12px;background:#21516c70}.eo-color-editor label{font-size:11px}.eo-color-editor-row{display:flex;gap:7px;margin-top:7px}.eo-color-preview{height:32px;min-width:56px;flex:1;border:1px solid #e8ffff85;border-radius:8px;overflow:hidden}.eo-color-preview input{width:100%;height:100%;padding:0;opacity:0;cursor:pointer}.eo-color-editor-row>input{width:79px;min-width:0;padding:5px 6px;background:#092037;border:1px solid #91cce087;border-radius:7px;color:#f6faff;font-size:11px;text-transform:uppercase}
-      .eo-gradient-settings{display:flex;align-items:end;gap:9px;margin-top:11px;padding:10px;border:1px solid #72c7de77;border-radius:11px;background:#071d30a8}.eo-gradient-preview{flex:0 0 25px;height:55px;border:1px solid #d0fcff;border-radius:8px;box-shadow:0 0 10px #69eceb58}.eo-gradient-settings label{min-width:0;flex:1;color:#d8eaf5;font-size:11px}.eo-gradient-settings label>div{display:flex;gap:5px;margin-top:5px}.eo-gradient-settings input[type=color]{width:34px;height:30px;flex:0 0 auto;padding:0;border:1px solid #8ddced;border-radius:7px;background:#0b2b42;cursor:pointer}.eo-gradient-settings input[type=text]{width:100%;min-width:0;padding:5px 6px;border:1px solid #83cde2;border-radius:7px;background:#0a2237;color:#fff;font-size:11px;text-transform:uppercase}.eo-swap{width:30px;height:30px;border:1px solid #77c9da;border-radius:8px;background:#17455a;color:#73f8e8}.eo-swap i{font-size:19px}
-      .eo-slider{display:flex;align-items:center;gap:12px;margin:4px 0 11px}.eo-slider input[type=range]{min-width:0;flex:1;height:8px;appearance:none;border:1px solid #68bfdb89;border-radius:9px;background:linear-gradient(90deg,#3ee9dd,#23799d 50%,#163958);cursor:pointer}.eo-slider input[type=range]::-webkit-slider-thumb{appearance:none;width:20px;height:20px;border:3px solid #e5fffe;border-radius:50%;background:#6bfff0;box-shadow:0 0 12px #39fbe6}.eo-slider input[type=range]::-moz-range-thumb{width:16px;height:16px;border:3px solid #e5fffe;border-radius:50%;background:#6bfff0;box-shadow:0 0 12px #39fbe6}.eo-slider output{min-width:66px;padding:7px 8px;text-align:center;background:#20415c;border:1px solid #91d9ee88;border-radius:9px;font-weight:700}
-      .eo-presets{display:flex;gap:9px}.eo-presets button{flex:1;padding:10px 8px;border:1px solid #77c4db82;border-radius:11px;background:linear-gradient(145deg,#0a273a9c,#163c57a6);color:#f0f7ff;text-align:center;font-size:13px;font-weight:700;box-shadow:inset 0 1px #ffffff20}.eo-presets small{display:block;margin-top:3px;font-size:10px;line-height:1.25;font-weight:400;color:#d0e7f5}.eo-modes button{min-height:84px}.eo-modes i{display:block;margin-bottom:3px;font-size:23px;color:#5af8e9}.eo-modes button:not(.active) i{color:#c0ddf5}
-      .eo-note{display:flex;align-items:flex-start;gap:6px;margin:10px 0 0;font-size:10px;line-height:1.4;color:#d2e9f3}.eo-note i{flex:0 0 auto;font-size:15px;color:#7ceee7}
-      .eo-problem{display:flex;gap:8px;align-items:center;padding:10px;margin:0 0 10px;border:1px solid #ffc9869e;border-radius:10px;background:#58321e7c;font-size:11px}.eo-problem i{color:#ffce83}
-      .eo-bottom{display:flex;gap:10px;align-items:center}.eo-preview{display:flex;align-items:center;gap:7px;flex:1;cursor:pointer;font-size:11px}.eo-preview input{accent-color:#51eede}.eo-disclosure{display:flex;align-items:center;gap:7px;padding:8px 11px;border:1px solid #7ac9e489;border-radius:10px;background:#12334da8;color:#ecf9ff;font-size:11px}.eo-disclosure i{font-size:17px;color:#61efe4}.eo-disclosure i:last-child{margin-left:5px}
-      .eo-advanced{display:flex;align-items:end;gap:9px;padding:11px;margin-top:8px;border:1px solid #78c9df69;border-radius:11px;background:#092639ad}.eo-advanced label{flex:1;font-size:10px}.eo-advanced input{display:block;width:100%;margin-top:4px;padding:5px;background:#102e42;border:1px solid #80d0df;border-radius:6px;color:#fff}.eo-advanced button{padding:7px;border:1px solid #67b8cba0;border-radius:7px;background:#173e50;color:#f2ffff;font-size:10px}
-      .eo-format-note{margin:8px 0 0;color:#afd8e8;font-size:10px;line-height:1.35}.eo-credit{margin:5px 0 0;color:#a8d7e2;text-align:right;font-size:10px}
-      .eo-ui button:focus-visible,.eo-ui input:focus-visible,.eo-ui select:focus-visible,#easy_outline_dialog .dialog_bar button:focus-visible{outline:2px solid #c7fffb;outline-offset:2px}
-      @media(max-width:620px){.eo-color-layout{grid-template-columns:1fr}}
-      @media(max-width:430px){.eo-ui{padding:15px 12px 6px}.eo-hero h2{font-size:23px}.eo-brand{width:45px;height:45px}.eo-brand i{font-size:26px}.eo-panel{padding:12px}.eo-colors{gap:1px}.eo-swatch,.eo-custom{font-size:9px}.eo-swatch>span,.eo-custom input{width:24px;height:24px}.eo-bottom{display:block}.eo-disclosure{margin-top:7px}.eo-advanced{flex-wrap:wrap}}
+      #easy_outline_dialog {min-width:0; max-width:calc(100vw - 16px); border-radius:8px}
+      #easy_outline_dialog .dialog_content {margin:0; overflow:auto; max-height:calc(100vh - 190px)}
+      #easy_outline_dialog .button_bar {margin:0; padding:10px 16px; border-top:1px solid var(--color-button)}
+      #easy_outline_dialog .confirm_btn {background:var(--color-accent); color:var(--color-accent_text)}
+      .eo-ui {padding:14px 18px; color:var(--color-text); font-size:13px; line-height:1.4}
+      .eo-ui *, .eo-ui *::after {box-sizing:border-box}
+      .eo-ui button, .eo-ui select {min-width:0; min-height:28px; height:auto; border-radius:4px; font:inherit}
+      .eo-ui select {appearance:auto; width:100%; padding:4px 8px}
+      .eo-ui :focus-visible {outline:2px solid var(--color-accent); outline-offset:2px}
+      .eo-ui h3, .eo-ui p {margin:0}
+      .eo-ui h3, .eo-details summary {font-size:13px; font-weight:600}
+      .eo-row {display:grid; grid-template-columns:minmax(84px,1fr) minmax(0,2fr); align-items:center; gap:10px}
+      .eo-row + .eo-row {margin-top:8px}
+      .eo-line {display:flex; align-items:center; justify-content:space-between; gap:10px}
+      .eo-section {margin-top:14px; padding:12px 0; border-top:1px solid var(--color-button)}
+      .eo-section + .eo-section {margin-top:0}
+      .eo-segments {display:flex; gap:2px; padding:2px; background:var(--color-back); border-radius:5px}
+      .eo-segments button, .eo-sides button {background:transparent; padding:3px 10px; border:1px solid transparent}
+      .eo-segments button[aria-pressed=true], .eo-sides button[aria-pressed=true] {background:var(--color-selected); color:var(--color-light); border-color:var(--color-subtle_text)}
+      .eo-ui button:hover, .eo-details summary:hover {color:var(--color-light); background-color:var(--color-button)}
+      .eo-palette, .eo-gradient {margin-top:10px}
+      .eo-swatches {display:flex; align-items:center; gap:3px}
+      .eo-swatches button {width:25px; min-height:25px; padding:3px; background:transparent; border:1px solid transparent; border-radius:50%}
+      .eo-swatches button::after {content:''; display:block; width:100%; height:17px; border-radius:50%; border:1px solid var(--color-subtle_text); background:var(--swatch)}
+      .eo-swatches button[aria-pressed=true] {border-color:var(--color-accent)}
+      .eo-picker, .eo-measure {display:inline-flex; align-items:center; gap:4px; padding:2px 5px; border-radius:4px; background:var(--color-back)}
+      .eo-picker input[type=color] {width:26px; height:24px; padding:0; background:transparent; cursor:pointer}
+      .eo-picker input[type=text], .eo-measure input {padding:2px 3px; border:0; background:transparent; font-variant-numeric:tabular-nums}
+      .eo-picker input[type=text] {width:8ch; text-transform:uppercase}
+      .eo-gradient {display:grid; grid-template-columns:8px auto max-content 32px; justify-content:start; align-items:center; gap:6px 10px}
+      .eo-ramp {grid-row:1 / 3; align-self:stretch; border-radius:3px}
+      .eo-swap {grid-column:4; grid-row:1 / 3}
+      .eo-swap i {font-size:17px; vertical-align:middle}
+      .eo-measure input {width:8ch; text-align:right}
+      .eo-range {display:block; width:100%; margin:7px 0}
+      .eo-presets button {flex:1}
+      .eo-details {border-top:1px solid var(--color-button)}
+      .eo-details summary {display:flex; align-items:center; cursor:pointer; padding:10px 2px; list-style:none}
+      .eo-details summary::-webkit-details-marker {display:none}
+      .eo-details summary::after {content:''; width:7px; height:7px; flex:none; margin:0 4px 3px auto; border:solid var(--color-subtle_text); border-width:0 1.5px 1.5px 0; transform:rotate(45deg)}
+      .eo-details[open] summary::after {transform:rotate(225deg); margin-bottom:-3px}
+      .eo-details summary span, .eo-preview span, .eo-hint, .eo-measure span {font-size:12px; font-weight:400; color:var(--color-subtle_text)}
+      .eo-details summary span {margin-left:8px}
+      .eo-sides {display:grid; grid-template-columns:1fr 1fr; gap:4px}
+      .eo-sides button {border-color:var(--color-button)}
+      .eo-sides button:first-child {grid-column:1/-1}
+      .eo-directions .eo-hint {margin:6px 0 12px}
+      .eo-advanced {display:grid; gap:8px; padding-bottom:12px}
+      .eo-check {display:inline-flex; gap:7px; align-items:center; cursor:pointer}
+      .eo-preview {padding-top:10px; border-top:1px solid var(--color-button)}
+      .eo-ui .eo-problem {padding:8px 10px; margin-top:8px; border-left:2px solid var(--color-warning); background:var(--color-back)}
+      @media (max-width:420px) {
+        .eo-ui {padding:10px 12px}
+        .eo-palette {flex-wrap:wrap}
+        .eo-row {grid-template-columns:minmax(72px,1fr) minmax(0,2fr)}
+      }
     `);
     actions.push(new Action('easy_outline_open', {name: 'Easy Outline…', icon: 'border_outer',
       description: 'Crear o actualizar un contorno automáticamente', condition: supported, click: openDialog}));
