@@ -1,4 +1,4 @@
-// Easy Outline 1.0.8 — Por Pavito — MIT — Archivo instalable. Generado con npm run build.
+// Easy Outline 1.1.1 — Por Pavito — MIT — Archivo instalable. Generado con npm run build.
 (function () {
 'use strict';
 /* Original implementation. Pure geometry: no Blockbench or DOM dependencies. */
@@ -175,11 +175,12 @@ const actions = [], properties = [];
 let style, dialog, preview, previewTimer;
 let hiddenMeshes = [];
 let sessionOptions = {preset: 'normal', thickness: 0.25, color: '#ffffff', colorMode: 'solid',
-  gradientTop: '#ffffff', gradientBottom: '#398dff', clean: false};
+  gradientTop: '#ffffff', gradientBottom: '#398dff', clean: false, embedTexture: true};
 const presets = {fine: 0.10, normal: 0.25, bold: 0.5};
 const supported = () => !!Project && ['bedrock', 'bedrock_block', 'java_block', 'free'].includes(Format.id);
 const isOutline = cube => cube[META]?.kind === 'outline';
 const isSource = cube => cube[META]?.kind === 'source';
+const sharedAtlas = () => Format.single_texture || Format.single_texture_default;
 const own = texture => texture[META]?.kind === 'color';
 function message(text) { Blockbench.showQuickMessage(text, 4000); }
 function error(err) {
@@ -203,17 +204,21 @@ function selectedCubes() {
   }
   return [...result];
 }
-function resolve(scope) {
-  const selected = scope === 'all' ? Cube.all : selectedCubes();
-  const ids = new Set(selected.filter(c => !isOutline(c)).map(c => c.uuid));
-  const batches = new Set(selected.filter(c => c[META]?.batch).map(c => c[META].batch));
-  // A cleaned shell is a single operation: updating one member recomputes the
-  // whole batch, including sources whose surfaces were completely occluded.
-  for (const c of Cube.all) if (isSource(c) && batches.has(c[META].batch)) ids.add(c.uuid);
-  const sources = Cube.all.filter(c => !isOutline(c) && ids.has(c.uuid) && visible(c));
-  const old = Cube.all.filter(c => isOutline(c) && (scope === 'all' || batches.has(c[META].batch) || ids.has(c[META].source)));
-  const tracked = Cube.all.filter(c => isSource(c) && (scope === 'all' || batches.has(c[META].batch) || ids.has(c.uuid)));
-  return {sources, old, tracked};
+function sourceBatches(cube) {
+  const data = cube[META];
+  if (!isSource(cube)) return {};
+  // Projects from 1.1.0 and earlier stored one batch per source.
+  return data.batches || (data.batch ? {[data.batch]: data.options || {}} : {});
+}
+function resolve(scope, batch) {
+  if (batch) {
+    const old = Cube.all.filter(c => isOutline(c) && c[META].batch === batch);
+    const ids = new Set(old.map(c => c[META].source));
+    const sources = Cube.all.filter(c => !isOutline(c) && (ids.has(c.uuid) || sourceBatches(c)[batch]));
+    return {sources, old};
+  }
+  const ids = scope === 'selection' ? new Set(selectedCubes().map(c => isOutline(c) ? c[META].source : c.uuid)) : null;
+  return {sources: Cube.all.filter(c => !isOutline(c) && visible(c) && (!ids || ids.has(c.uuid))), old: []};
 }
 function snapshot(c) {
   return {id: c.uuid, from: c.from.slice(), to: c.to.slice(), inflate: c.inflate,
@@ -234,19 +239,20 @@ function getOptions(data) {
   }
   return {scope: data.scope === 'selection' ? 'selection' : 'all',
     color: /^#[0-9a-f]{6}$/i.test(color || '') ? color.toLowerCase() : '#ffffff',
+    embedTexture: data.embedTexture !== false, targetTexture: data.targetTexture || null,
     colorMode, gradientTop: (gradientTop || '#ffffff').toLowerCase(), gradientBottom: (gradientBottom || '#398dff').toLowerCase(),
     thickness: Number(data.thickness), clean: !!data.clean, preset: data.preset || 'custom'};
 }
 function prepare(data) {
   if (!supported()) throw new Error('Abre un modelo Generic Model, Bedrock Entity, Bedrock Block o Java Block/Item.');
-  if (Format.single_texture || Format.single_texture_default) validateAtlasTextures();
   const options = getOptions(data);
-  const target = resolve(options.scope);
+  const atlasTextures = getAtlasTextures(options);
+  const target = resolve(options.scope, data.editBatch);
   const plan = engine.plan(target.sources.map(snapshot), options);
   if (Format.id === 'java_block' && Format.cube_size_limiter && plan.pieces.some(p => [...p.from, ...p.to].some(n => n < -16 || n > 32))) {
     throw new Error('El contorno supera el espacio disponible de este formato Java (−16 a 32). Reduce el grosor o mueve el modelo hacia el centro.');
   }
-  return {...target, options, plan};
+  return {...target, options, plan, atlasTextures};
 }
 function clearPreview() {
   clearTimeout(previewTimer);
@@ -333,9 +339,17 @@ function closeDialogOnProjectChange() {
   else clearPreview();
 }
 // Prepare PNGs before opening an Undo transaction. Source images are copied
-// pixel-for-pixel; their UV coordinates never move or get rescaled.
-function validateAtlasTextures() {
-  const textures = Texture.all.slice();
+// pixel-for-pixel. UV sizing depends on the format's texture grid.
+function getAtlasTextures(options) {
+  if (!sharedAtlas() && !options.embedTexture) return [];
+  let textures = Texture.all.slice();
+  if (!sharedAtlas()) {
+    const candidates = textures.filter(t => !own(t));
+    if (!candidates.length && !options.targetTexture) return [];
+    const target = candidates.find(t => t.uuid === options.targetTexture);
+    if (!target) throw new Error('Elige una textura del proyecto para integrar el contorno.');
+    textures = [target];
+  }
   if (!textures.length) throw new Error('Añade primero la textura del modelo. Easy Outline reservará el color del borde automáticamente.');
   if (textures.some(t => t.error || !t.width || !t.height || !t.img.complete)) throw new Error('Espera a que termine de cargar la textura del modelo.');
   if (textures.some(t => t.frameCount > 1)) {
@@ -351,58 +365,6 @@ function validateAtlasTextures() {
   }
   return textures;
 }
-function prepareColor(color) {
-  const single = Format.single_texture || Format.single_texture_default;
-  if (!single) {
-    const existing = Texture.all.find(t => own(t) && t[META].color === color);
-    if (existing) return {kind: 'existing', texture: existing, uv: [4, 4, 12, 12]};
-    const canvas = document.createElement('canvas');
-    canvas.width = canvas.height = 16;
-    const ctx = canvas.getContext('2d'); ctx.fillStyle = color; ctx.fillRect(0, 0, 16, 16);
-    return {kind: 'new', data: canvas.toDataURL(), color, uv: [4, 4, 12, 12]};
-  }
-  const textures = validateAtlasTextures();
-  const first = textures[0];
-  const pixelX = first.width / Project.texture_width, pixelY = first.height / Project.texture_height;
-  const meta = first[META];
-  // An atlas row has room for many colors. Reuse it only if its dimensions and
-  // UV resolution are still exactly those recorded by the plugin.
-  const compatible = meta?.kind === 'atlas' && meta.width === first.width && meta.height === first.height &&
-    meta.uvWidth === Project.texture_width && meta.uvHeight === Project.texture_height &&
-    textures.every(t => JSON.stringify(t[META]?.slots) === JSON.stringify(meta.slots));
-  const slot = compatible && meta.slots?.[color];
-  if (slot) {
-    const wanted = [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16));
-    const intact = textures.every(t => {
-      const pixel = t.ctx.getImageData(Math.floor(slot[0] * pixelX), Math.floor(slot[1] * pixelY), 1, 1).data;
-      return pixel[3] === 255 && wanted.every((v, i) => v === pixel[i]);
-    });
-    if (intact) return {kind: 'atlas-existing', textures, uv: slot};
-  }
-  if (Cube.all.filter(c => !isOutline(c)).some(c => Object.values(c.faces).some(f => f.texture !== null &&
-      f.uv.some((v, i) => v < -1e-6 || v > (i % 2 ? Project.texture_height : Project.texture_width) + 1e-6)))) {
-    throw new Error('Hay UV fuera de la textura. Colócalas dentro del lienzo antes de añadir la franja de color para conservar su apariencia.');
-  }
-  const index = compatible ? Object.keys(meta.slots).length : 0;
-  const capacity = Math.floor(first.width / 4);
-  const reuse = compatible && index < capacity;
-  const x = reuse ? index * 4 : 0;
-  const y = reuse ? meta.row : first.height;
-  const width = Math.max(first.width, 4);
-  const height = reuse ? first.height : first.height + 4;
-  if (width > 8192 || height > 8192) throw new Error('La textura resultante excedería 8192 píxeles. Reduce su tamaño antes de continuar.');
-  const uvWidth = width / pixelX, uvHeight = height / pixelY;
-  const uv = [(x + 1) / pixelX, (y + 1) / pixelY, (x + 3) / pixelX, (y + 3) / pixelY];
-  const changes = textures.map(texture => {
-    const canvas = document.createElement('canvas'); canvas.width = width; canvas.height = height;
-    const ctx = canvas.getContext('2d'); ctx.drawImage(texture.canvas, 0, 0);
-    ctx.fillStyle = color; ctx.fillRect(x, y, 4, 4);
-    return {texture, data: canvas.toDataURL(), swatch: {x, y, color}, meta: {kind: 'atlas', width, height, uvWidth, uvHeight,
-      row: y, originalSides: texture[META]?.originalSides ?? texture.render_sides,
-      slots: {...(reuse ? texture[META].slots : {}), [color]: uv}}};
-  });
-  return {kind: 'atlas', changes, uv, uvWidth, uvHeight};
-}
 function drawGradient(ctx, x, y, width, height, top, bottom) {
   const ramp = ctx.createLinearGradient(0, y + 2, 0, y + height - 2);
   ramp.addColorStop(0, top);
@@ -410,67 +372,135 @@ function drawGradient(ctx, x, y, width, height, top, bottom) {
   ctx.fillStyle = ramp;
   ctx.fillRect(x, y, width, height);
 }
-function prepareGradient(top, bottom) {
-  const key = `${top}:${bottom}`;
-  const single = Format.single_texture || Format.single_texture_default;
-  if (!single) {
-    const existing = Texture.all.find(t => own(t) && t[META].color === key &&
-      t.width === 64 && t.height === 64 && !(t.frameCount > 1));
-    if (existing) return {kind: 'existing', texture: existing, uv: [4, 0.5, 12, 15.5], gradient: true};
+function prepareSeparatePaint(options) {
+  const {color, gradientTop: top, gradientBottom: bottom} = options;
+  if (options.colorMode !== 'gradient') {
+    const existing = Texture.all.find(t => own(t) && t[META].color === color);
+    if (existing) return {kind: 'existing', texture: existing, uv: [4, 4, 12, 12]};
     const canvas = document.createElement('canvas');
-    canvas.width = canvas.height = 64;
-    drawGradient(canvas.getContext('2d'), 0, 0, 64, 64, top, bottom);
-    return {kind: 'new', data: canvas.toDataURL(), color: key,
-      name: `easy_outline_gradient_${top.slice(1)}_${bottom.slice(1)}.png`,
-      uv: [4, 0.5, 12, 15.5], gradient: true};
+    canvas.width = canvas.height = 16;
+    const ctx = canvas.getContext('2d'); ctx.fillStyle = color; ctx.fillRect(0, 0, 16, 16);
+    return {kind: 'new', data: canvas.toDataURL(), color, uv: [4, 4, 12, 12]};
   }
-  const textures = validateAtlasTextures();
-  const first = textures[0];
-  const pixelX = first.width / Project.texture_width, pixelY = first.height / Project.texture_height;
-  const meta = first[META];
-  const compatible = meta?.kind === 'gradient-atlas' && meta.width === first.width && meta.height === first.height &&
-    meta.uvWidth === Project.texture_width && meta.uvHeight === Project.texture_height &&
-    textures.every(t => JSON.stringify(t[META]?.gradientSlots) === JSON.stringify(meta.gradientSlots));
-  const slot = compatible && meta.gradientSlots?.[key];
-  if (slot) {
-    const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
-    const intact = textures.every(t => {
-      const firstPixel = t.ctx.getImageData(slot.pixel[0] + 1, slot.pixel[1], 1, 1).data;
-      const lastPixel = t.ctx.getImageData(slot.pixel[0] + 1, slot.pixel[1] + 67, 1, 1).data;
-      return firstPixel[3] === 255 && lastPixel[3] === 255 &&
-        rgb(top).every((value, i) => firstPixel[i] === value) &&
-        rgb(bottom).every((value, i) => lastPixel[i] === value);
-    });
-    if (intact) return {kind: 'gradient-atlas-existing', textures, uv: slot.uv, gradient: true};
-  }
-  if (Cube.all.filter(c => !isOutline(c)).some(c => Object.values(c.faces).some(f => f.texture !== null &&
-      f.uv.some((v, i) => v < -1e-6 || v > (i % 2 ? Project.texture_height : Project.texture_width) + 1e-6)))) {
-    throw new Error('Hay UV fuera de la textura. Colócalas dentro del lienzo antes de añadir el degradado.');
-  }
-  const existingSlots = compatible ? Object.values(meta.gradientSlots || {}) : [];
-  const index = existingSlots.reduce((n, entry) => Math.max(n, Math.floor(entry.pixel[0] / 4) + 1), 0);
-  const width = Math.max(first.width, 4);
-  const reuse = compatible && index < Math.floor(width / 4);
-  const x = reuse ? index * 4 : 0;
-  const y = reuse ? meta.row : first.height;
-  const height = reuse ? first.height : first.height + 68;
-  if (width > 8192 || height > 8192) throw new Error('La textura resultante excedería 8192 píxeles. Reduce su tamaño antes de continuar.');
-  const uvWidth = width / pixelX, uvHeight = height / pixelY;
-  const uv = [(x + 1) / pixelX, (y + 2) / pixelY, (x + 3) / pixelX, (y + 66) / pixelY];
-  const changes = textures.map(texture => {
-    const canvas = document.createElement('canvas'); canvas.width = width; canvas.height = height;
-    const ctx = canvas.getContext('2d'); ctx.drawImage(texture.canvas, 0, 0);
-    drawGradient(ctx, x, y, 4, 68, top, bottom);
-    return {texture, data: canvas.toDataURL(), swatch: {x, y, top, bottom},
-      meta: {kind: 'gradient-atlas', width, height, uvWidth, uvHeight, row: y,
-        originalSides: texture[META]?.originalSides ?? texture.render_sides,
-        gradientSlots: {...(reuse ? texture[META].gradientSlots : {}), [key]: {pixel: [x, y], uv}}}};
-  });
-  return {kind: 'gradient-atlas', changes, uv, uvWidth, uvHeight, gradient: true};
+  const key = top + ':' + bottom;
+  const existing = Texture.all.find(t => own(t) && t[META].color === key &&
+    t.width === 64 && t.height === 64 && !(t.frameCount > 1));
+  if (existing) return {kind: 'existing', texture: existing, uv: [4, 0.5, 12, 15.5], gradient: true};
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 64;
+  drawGradient(canvas.getContext('2d'), 0, 0, 64, 64, top, bottom);
+  return {kind: 'new', data: canvas.toDataURL(), color: key,
+    name: `easy_outline_gradient_${top.slice(1)}_${bottom.slice(1)}.png`,
+    uv: [4, 0.5, 12, 15.5], gradient: true};
 }
-function preparePaint(options) {
-  return options.colorMode === 'gradient'
-    ? prepareGradient(options.gradientTop, options.gradientBottom) : prepareColor(options.color);
+// A transparent texel can still belong to a face (holes, cutouts or hidden
+// parts). Mask face bounds as well as painted pixels before looking for space.
+function findFreeSwatch(textures, bounds, height) {
+  const first = textures[0];
+  if (first.width < 4 || first.height < height) return;
+  const mask = document.createElement('canvas');
+  mask.width = first.width; mask.height = first.height;
+  const ctx = mask.getContext('2d', {willReadFrequently: true});
+  for (const t of textures) {
+    ctx.drawImage(t.canvas, 0, 0);
+    if (t.layers_enabled) for (const layer of t.layers) {
+      if (layer.canvas) ctx.drawImage(layer.canvas, ...layer.offset);
+    }
+  }
+  for (const [x, y, w, h] of bounds) ctx.fillRect(x, y, w, h);
+  const clearHeights = new Uint16Array(mask.width);
+  for (let top = 0; top < mask.height; top += 64) {
+    const rows = Math.min(64, mask.height - top);
+    const pixels = ctx.getImageData(0, top, mask.width, rows).data;
+    for (let dy = 0; dy < rows; dy++) {
+      let clearWidth = 0;
+      for (let x = 0; x < mask.width; x++) {
+        const alpha = pixels[(dy * mask.width + x) * 4 + 3];
+        clearHeights[x] = alpha ? 0 : clearHeights[x] + 1;
+        clearWidth = clearHeights[x] >= height ? clearWidth + 1 : 0;
+        if (clearWidth === 4) return {x: x - 3, y: top + dy + 1 - height};
+      }
+    }
+  }
+}
+function prepareAtlas(options, textures) {
+  const first = textures[0];
+  const uvW = first.getUVWidth(), uvH = first.getUVHeight();
+  const gradient = options.colorMode === 'gradient';
+  const swatch = document.createElement('canvas');
+  swatch.width = 4;
+  swatch.height = gradient ? 68 : 4;
+  const key = gradient ? `${options.gradientTop}:${options.gradientBottom}` : options.color;
+  const ctx = swatch.getContext('2d');
+  if (gradient) drawGradient(ctx, 0, 0, 4, swatch.height, options.gradientTop, options.gradientBottom);
+  else { ctx.fillStyle = options.color; ctx.fillRect(0, 0, 4, 4); }
+
+  // Store positions in pixels so existing slots survive subsequent atlas growth.
+  const meta = first[META];
+  const compatible = meta?.swatches && textures.every(t => t[META]?.width === t.width &&
+    t[META]?.height === t.height && JSON.stringify(t[META]?.swatches) === JSON.stringify(meta.swatches));
+  const slots = compatible ? meta.swatches : {};
+  function swatchUV(x, y, unitX, unitY) {
+    const inset = gradient ? 2 : 1;
+    return [(x + 1) * unitX, (y + inset) * unitY, (x + 3) * unitX, (y + swatch.height - inset) * unitY];
+  }
+  const previous = slots[key];
+  if (previous) {
+    const expected = ctx.getImageData(0, 0, 4, swatch.height).data;
+    const intact = textures.every(t => t.ctx.getImageData(previous.x, previous.y, 4, swatch.height)
+      .data.every((v, i) => v === expected[i]));
+    if (intact) return {kind: 'atlas-existing', textures, gradient,
+      uv: swatchUV(previous.x, previous.y, uvW / first.width, uvH / first.height)};
+  }
+
+  const cubesToRemap = [];
+  const bounds = [];
+  for (const element of Outliner.elements) {
+    let usesAtlas = false;
+    for (const face of Object.values(element.faces || {})) {
+      if (face.texture === null || (!sharedAtlas() && face.getTexture() !== first)) continue;
+      const coords = Array.isArray(face.uv) ? face.uv : Object.values(face.uv || {}).flat();
+      if (coords.some((v, i) => v < -1e-6 || v > (i % 2 ? uvH : uvW) + 1e-6)) {
+        throw new Error('Hay UV fuera de la textura de destino. Colócalas dentro del lienzo antes de ampliarlo.');
+      }
+      if (coords.length) {
+        const xs = coords.filter((_, i) => i % 2 === 0).map(u => u * first.width / uvW);
+        const ys = coords.filter((_, i) => i % 2 === 1).map(v => v * first.height / uvH);
+        const x = Math.floor(Math.min(...xs)), y = Math.floor(Math.min(...ys));
+        bounds.push([x, y, Math.max(1, Math.ceil(Math.max(...xs)) - x), Math.max(1, Math.ceil(Math.max(...ys)) - y)]);
+      }
+      usesAtlas = true;
+    }
+    if (usesAtlas && Format.id === 'java_block') cubesToRemap.push(element);
+  }
+  const free = options.embedTexture && findFreeSwatch(textures, bounds, swatch.height);
+  const {x, y} = free || {x: 0, y: first.height};
+  let width = Math.max(first.width, 4), height = Math.max(first.height, y + swatch.height);
+  // Java has a shared UV grid and reads tall sprites as animation frames.
+  // Keep the sprite aspect ratio and remap only faces sampling this texture.
+  const fixedUV = Format.id === 'java_block';
+  if (fixedUV) {
+    const scale = 2 ** Math.ceil(Math.log2(Math.max(width / first.width, height / first.height)));
+    width = first.width * scale;
+    height = first.height * scale;
+  }
+  if (width > 8192 || height > 8192) throw new Error('La textura resultante excedería 8192 píxeles.');
+  const uvWidth = fixedUV ? uvW : width * uvW / first.width;
+  const uvHeight = fixedUV ? uvH : height * uvH / first.height;
+  const changes = textures.map(texture => {
+    const canvas = document.createElement('canvas');
+    canvas.width = width; canvas.height = height;
+    const dest = canvas.getContext('2d');
+    dest.drawImage(texture.canvas, 0, 0);
+    dest.drawImage(swatch, x, y);
+    return {texture, data: canvas.toDataURL(), swatch: {x, y, canvas: swatch},
+      meta: {kind: 'atlas', width, height, originalSides: texture[META]?.originalSides ?? texture.render_sides,
+        swatches: {...slots, [key]: {x, y}}}};
+  });
+  return {kind: 'atlas', changes, textures, uvWidth, uvHeight, gradient,
+    uv: swatchUV(x, y, uvWidth / width, uvHeight / height),
+    cubesToRemap: width === first.width && height === first.height ? [] : cubesToRemap,
+    scaleX: first.width / width, scaleY: first.height / height};
 }
 function applyColor(prepared, trackedTextures) {
   if (prepared.kind === 'existing') return prepared.texture;
@@ -482,26 +512,35 @@ function applyColor(prepared, trackedTextures) {
     trackedTextures.push(texture);
     return texture;
   }
-  if (prepared.kind === 'atlas' || prepared.kind === 'gradient-atlas') {
-    Project.texture_width = prepared.uvWidth;
-    Project.texture_height = prepared.uvHeight;
+  if (prepared.kind === 'atlas') {
+    if (sharedAtlas()) {
+      Project.texture_width = prepared.uvWidth;
+      Project.texture_height = prepared.uvHeight;
+    }
+    for (const cube of prepared.cubesToRemap) {
+      if (cube.box_uv) cube.setUVMode(false);
+      for (const face of Object.values(cube.faces)) {
+        if (face.getTexture() === prepared.textures[0]) {
+          face.uv = face.uv.map((v, i) => v * (i % 2 ? prepared.scaleY : prepared.scaleX));
+        }
+      }
+    }
     for (const change of prepared.changes) {
+      if (Format.per_texture_uv_size) {
+        change.texture.uv_width = prepared.uvWidth;
+        change.texture.uv_height = prepared.uvHeight;
+      }
       change.texture[META] = change.meta;
       change.texture.keep_size = true;
       change.texture.render_sides = 'front';
       if (change.texture.layers_enabled) {
         // Preserve all original layers (including hidden ones, blend modes,
         // offsets and the active selection). Append only the reserved swatch.
-        const layer = new TextureLayer({name: change.swatch.color ? `Easy Outline ${change.swatch.color}` : 'Easy Outline degradado',
+        const layer = new TextureLayer({name: prepared.gradient ? 'Easy Outline degradado' : 'Easy Outline color',
           offset: [change.swatch.x, change.swatch.y], visible: true, opacity: 100,
           blend_mode: 'default'}, change.texture);
-        layer.setSize(4, change.swatch.color ? 4 : 68);
-        if (change.swatch.color) {
-          layer.ctx.fillStyle = change.swatch.color;
-          layer.ctx.fillRect(0, 0, 4, 4);
-        } else {
-          drawGradient(layer.ctx, 0, 0, 4, 68, change.swatch.top, change.swatch.bottom);
-        }
+        layer.setSize(4, change.swatch.canvas.height);
+        layer.ctx.drawImage(change.swatch.canvas, 0, 0);
         change.texture.layers.push(layer);
         change.texture.width = change.meta.width;
         change.texture.height = change.meta.height;
@@ -515,16 +554,21 @@ function applyColor(prepared, trackedTextures) {
   } else {
     for (const texture of prepared.textures) { texture.render_sides = 'front'; texture.updateMaterial(); }
   }
-  return Texture.getDefault() || Texture.all[0];
+  return sharedAtlas() ? Texture.getDefault() || prepared.textures[0] : prepared.textures[0];
 }
 function cleanupColors() {
   const used = new Set();
+  const outlineTextures = new Set();
   for (const element of Outliner.elements) {
-    for (const face of Object.values(element.faces || {})) if (face.texture) used.add(face.texture);
+    for (const face of Object.values(element.faces || {})) if (face.texture) {
+      used.add(face.texture);
+      if (isOutline(element)) outlineTextures.add(face.texture);
+    }
   }
   for (const texture of Texture.all.slice()) {
     if (own(texture) && !used.has(texture.uuid)) texture.remove(true);
-    if (['atlas', 'gradient-atlas'].includes(texture[META]?.kind) && !Cube.all.some(isOutline)) {
+    if (['atlas', 'gradient-atlas'].includes(texture[META]?.kind) &&
+        (sharedAtlas() ? !outlineTextures.size : !outlineTextures.has(texture.uuid))) {
       texture.render_sides = texture[META].originalSides || 'auto';
       texture.updateMaterial();
     }
@@ -533,18 +577,19 @@ function cleanupColors() {
 function apply(data) {
   clearPreview();
   const result = prepare(data);
-  const color = preparePaint(result.options);
-  const elements = [...new Set([...result.sources, ...result.old, ...result.tracked])];
+  const color = result.atlasTextures.length ? prepareAtlas(result.options, result.atlasTextures) : prepareSeparatePaint(result.options);
+  const elements = [...new Set([...result.sources, ...result.old, ...(color.cubesToRemap || [])])];
   const textures = Texture.all.slice();
   Undo.initEdit({elements, textures, bitmap: true, uv_mode: true, outliner: true, selection: true});
   try {
     const texture = applyColor(color, textures);
-    const batch = guid();
+    const batch = data.editBatch || guid();
     const byId = new Map(result.sources.map(c => [c.uuid, c]));
     const range = color.gradient ? gradientEngine.extent(result.plan.pieces) : null;
     result.old.forEach(c => c.remove());
-    result.tracked.forEach(c => { c[META] = {}; });
-    for (const c of result.sources) c[META] = {kind: 'source', batch, options: result.options};
+    for (const c of result.sources) {
+      c[META] = {kind: 'source', batches: {...sourceBatches(c), [batch]: result.options}};
+    }
     for (const piece of result.plan.pieces) {
       const source = byId.get(piece.source);
       const faces = Object.fromEntries(Object.keys(source.faces).map(face => [face,
@@ -559,7 +604,7 @@ function apply(data) {
     }
     cleanupColors();
     Canvas.updateAll();
-    Undo.finishEdit('Easy Outline: crear / actualizar', {
+    Undo.finishEdit(data.editBatch ? 'Easy Outline: editar contorno' : 'Easy Outline: crear contorno', {
       elements: elements.filter(c => Cube.all.includes(c)), textures: Texture.all.slice(),
       bitmap: true, uv_mode: true, outliner: true, selection: true
     });
@@ -571,18 +616,161 @@ function apply(data) {
     throw e;
   }
 }
-function removeOutlines(scope = 'all') {
+function removeOutlines(batch) {
   clearPreview();
-  const {old, tracked} = resolve(scope);
+  const old = Cube.all.filter(c => isOutline(c) && (!batch || c[META].batch === batch));
+  const tracked = Cube.all.filter(c => isSource(c) && (!batch || sourceBatches(c)[batch]));
   if (!old.length && !tracked.length) { message('No hay contornos de Easy Outline en este ámbito.'); return; }
   Undo.initEdit({elements: [...old, ...tracked], textures: Texture.all.slice(), bitmap: true, outliner: true, selection: true});
   try {
     old.forEach(c => c.remove());
-    tracked.forEach(c => { c[META] = {}; });
+    for (const c of tracked) {
+      const batches = {...sourceBatches(c)};
+      delete batches[batch];
+      c[META] = batch && Object.keys(batches).length ? {kind: 'source', batches} : {};
+    }
     cleanupColors();
     Canvas.updateAll();
     Undo.finishEdit('Easy Outline: quitar contorno', {elements: tracked, textures: Texture.all.slice(), bitmap: true, outliner: true, selection: true});
     message(`Se quitaron ${old.length} piezas de contorno. Los cubos originales se conservan.`);
+  } catch (e) { Undo.cancelEdit(true); throw e; }
+}
+function selectedTextures() {
+  return Texture.all.filter(t => t.selected || t.multi_selected);
+}
+// Blockbench normally clears the extra selections when the context menu is
+// opened on a secondary texture. Keep the native menu and the selected set.
+function openSelectedTextureMenu(event) {
+  if (!supported()) return;
+  const row = event.target.closest?.('#texture_list li.texture.multi_selected');
+  if (!row) return;
+  const selected = selectedTextures();
+  const texture = selected.find(t => t.uuid === row.getAttribute('texid'));
+  if (!texture || texture === Texture.selected || selected.length < 2) return;
+  event.preventDefault();
+  event.stopPropagation();
+  Prop.active_panel = 'textures';
+  texture.menu.open(event, texture);
+}
+function packTextures(textures) {
+  const sorted = textures.slice().sort((a, b) => b.height - a.height || b.width - a.width);
+  const area = sorted.reduce((sum, t) => sum + t.width * t.height, 0);
+  const limit = 8192;
+  const tooLarge = () => new Error('El atlas resultante supera el límite de 8192 × 8192 píxeles.');
+  if (sorted.some(t => Math.max(t.width, t.height) > limit) || area > limit * limit) throw tooLarge();
+  let rowWidth = Math.max(...sorted.map(t => t.width), 2 ** Math.ceil(Math.log2(Math.sqrt(area))));
+  while (rowWidth <= limit) {
+    const slots = new Map();
+    let x = 0, y = 0, rowHeight = 0, width = 0;
+    for (const t of sorted) {
+      if (x && x + t.width > rowWidth) { y += rowHeight; x = 0; rowHeight = 0; }
+      slots.set(t.uuid, {texture: t, x, y});
+      x += t.width;
+      width = Math.max(width, x);
+      rowHeight = Math.max(rowHeight, t.height);
+    }
+    const height = y + rowHeight;
+    // A tall bitmap on a shared UV grid is interpreted as a flipbook.
+    if (Format.animated_textures && !Format.per_texture_uv_size) {
+      width = Math.max(width, Math.ceil(height * Project.texture_width / Project.texture_height));
+    }
+    if (width <= limit && height <= limit) return {slots, width, height};
+    if (rowWidth === limit) break;
+    rowWidth = Math.min(limit, rowWidth * 2);
+  }
+  throw tooLarge();
+}
+function mergeTextures() {
+  const textures = selectedTextures();
+  if (!supported() || textures.length < 2) return;
+  if (textures.some(t => t.error || !t.img.complete || !t.width || !t.height)) {
+    throw new Error('Espera a que carguen todas las texturas seleccionadas.');
+  }
+  if (textures.some(t => t.frameCount > 1)) throw new Error('Unir texturas requiere imágenes estáticas.');
+  if (textures.some(t => t.getGroup()?.is_material || t.render_mode === 'layered' || t.render_mode !== textures[0].render_mode)) {
+    throw new Error('El atlas necesita texturas de color con un mismo modo de renderizado. Las capas editables de cada textura sí son compatibles.');
+  }
+  if (Format.single_texture && textures.length !== Texture.all.length && Outliner.elements.some(e => e.faces)) {
+    throw new Error('En Bedrock Entity todas las variantes comparten las UV. Selecciona todas las texturas del modelo para unirlas.');
+  }
+  const {slots, width, height} = packTextures(textures);
+  const uvWidth = Format.per_texture_uv_size ? width : Project.texture_width;
+  const uvHeight = Format.per_texture_uv_size ? height : Project.texture_height;
+  const edits = [];
+  let hasOutline = false;
+  for (const element of Outliner.elements) {
+    if (element.type === 'texture_mesh' && slots.has(element.getTexture()?.uuid)) {
+      throw new Error('Una malla de textura usa la imagen completa como geometría. Conviértela a cubos antes de unir su textura.');
+    }
+    const faces = [];
+    for (const face of Object.values(element.faces || {})) {
+      if (face.texture === null) continue;
+      const slot = slots.get(face.texture) || slots.get(face.getTexture()?.uuid);
+      if (!slot) continue;
+      const {texture, x, y} = slot;
+      function transform(coords) {
+        return coords.map((value, i) => {
+          const uvSize = i % 2 ? texture.getUVHeight() : texture.getUVWidth();
+          if (!Number.isFinite(value) || !(uvSize > 0) || value < -1e-6 || value > uvSize + 1e-6) {
+            throw new Error(`«${element.name}» tiene UV fuera de «${texture.name}». Ajusta sus UV al lienzo antes de unir las texturas.`);
+          }
+          return i % 2 ? (y + value * texture.height / uvSize) * uvHeight / height
+            : (x + value * texture.width / uvSize) * uvWidth / width;
+        });
+      }
+      const uv = Array.isArray(face.uv) ? transform(face.uv) :
+        Object.fromEntries(Object.entries(face.uv).map(([vertex, point]) => [vertex, transform(point)]));
+      faces.push({face, uv});
+    }
+    const retarget = Object.entries(sourceBatches(element)).filter(([, options]) => slots.has(options.targetTexture));
+    if (faces.length || retarget.length) edits.push({element, faces, retarget});
+    if (faces.length && isOutline(element)) hasOutline = true;
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = width; canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  for (const {texture, x, y} of slots.values()) ctx.drawImage(texture.canvas, x, y);
+  const png = canvas.toDataURL('image/png');
+  const names = new Set(Texture.all.map(t => t.name.toLowerCase()));
+  let name = 'atlas.png';
+  for (let n = 2; names.has(name); n++) name = `atlas_${n}.png`;
+  const base = textures.find(t => t === Texture.selected) || textures[0];
+  const index = Texture.all.indexOf(textures[0]);
+  const tracked = textures.slice();
+  const aspects = {elements: edits.map(edit => edit.element), textures: tracked, bitmap: true,
+    texture_order: true, selected_texture: true};
+  if (dialog) dialog.cancel();
+  Undo.initEdit(aspects);
+  try {
+    const atlas = new Texture({name, uv_width: uvWidth, uv_height: uvHeight, keep_size: true,
+      namespace: base.namespace, folder: base.folder, render_mode: base.render_mode,
+      render_sides: hasOutline ? 'front' : base.render_sides, particle: textures.some(t => t.particle),
+      use_as_default: textures.some(t => t.use_as_default)});
+    if (hasOutline) atlas[META] = {kind: 'atlas', originalSides: base[META]?.originalSides || base.render_sides};
+    atlas.fromDataURL(png).add(false);
+    tracked.push(atlas);
+    for (const {element, faces, retarget} of edits) {
+      if (element instanceof Cube && faces.length) {
+        if (element.box_uv) element.setUVMode(false);
+        element.autouv = 0;
+      }
+      for (const {face, uv} of faces) { face.uv = uv; face.texture = atlas.uuid; }
+      if (retarget.length) {
+        const batches = {...sourceBatches(element)};
+        for (const [id, options] of retarget) batches[id] = {...options, targetTexture: atlas.uuid};
+        element[META] = {kind: 'source', batches};
+      }
+    }
+    for (const t of textures) {
+      t.remove(true);
+      tracked.splice(tracked.indexOf(t), 1);
+    }
+    Texture.all.splice(Texture.all.indexOf(atlas), 1);
+    Texture.all.splice(index, 0, atlas);
+    atlas.select();
+    Canvas.updateAll();
+    Undo.finishEdit('Easy Outline: unir texturas', {...aspects, textures: [atlas]});
+    message(`${textures.length} texturas unidas en ${name} · Ctrl+Z para deshacer`);
   } catch (e) { Undo.cancelEdit(true); throw e; }
 }
 function exportBedrockEntity() {
@@ -678,7 +866,7 @@ async function exportBundle(entityTemplate) {
     'Este ZIP contiene los recursos de tu modelo y una copia editable .bbmodel.',
     'No es un pack instalable: no reemplaza el manifest, los controladores ni las definiciones de tu proyecto.',
     java ? 'Java: las referencias de textura del JSON ya apuntan a las rutas incluidas en assets/easy_outline.' :
-      'Bedrock: usa la geometría con la textura ampliada incluida; todas las variantes incluyen el color del contorno.',
+      'En Bedrock usa la geometría con las texturas incluidas. Todas las variantes contienen el color del contorno.',
     'La silueta requiere descartar caras traseras. Si el modelo queda tapado, revisa el material de doble cara de tu juego/addon.',
     'Las texturas del editor configuradas como una sola cara no cambian los materiales del juego.',
     'La compatibilidad del material y del motor debe comprobarse en tu versión de Minecraft.',
@@ -694,12 +882,13 @@ function help() {
     lines: [
       '1. Abre un modelo Generic Model, Bedrock Entity, Bedrock Block o Java Block/Item con su textura.',
       '2. Ve a Tools / Objetos → Easy Outline. Elige Nieve, Tinta, Dorado o un color personalizado.',
-      '3. Para un degradado, activa Degradado debajo del color y elige los colores de arriba y abajo. También puedes intercambiarlos. Ajusta el grosor y pulsa Crear / actualizar.',
-      'Para cambiarlo, abre de nuevo Easy Outline. Para eliminarlo, usa Quitar contorno. Ctrl+Z deshace toda la operación.',
-      'El modo Ligero crea una sola pieza EO por cubo original. Es el modo inicial. Para reducir un contorno existente, elige Todo el modelo visible → Ligero → Crear / actualizar: sustituye las piezas anteriores.',
+      '3. Para un degradado, activa Degradado y elige los colores de arriba y abajo. Ajusta el grosor y pulsa Aplicar.',
+      'Cada vez que abres Easy Outline se propone un contorno nuevo. Para modificar uno existente, elígelo en Contorno. También puedes quitar ese contorno desde Opciones adicionales. Ctrl+Z deshace la operación.',
+      'El modo Ligero crea una pieza por cubo original. Puedes elegirlo al editar un contorno para reducir su número de piezas.',
       'El modo Uniones limpias recorta superficies interiores entre cubos alineados del mismo hueso y puede crear más piezas. No une huesos independientes ni rotaciones distintas. El borde sigue el volumen del cubo, no los píxeles transparentes de su textura.',
       'El contador muestra piezas, caras y triángulos añadidos. Menos piezas no siempre significa menos caras: el rendimiento también depende de lo que se dibuja, el material y cuántos modelos hay en pantalla. No se estiman FPS.',
-      'Guarda el proyecto .bbmodel para conservar los controles de actualización. Exporta el modelo Y las texturas: en Bedrock el color o degradado se reserva en una franja nueva sin repintar los píxeles originales.',
+      'Elige la textura de destino para integrar el contorno. En Generic Model y Java puedes desactivar la integración para usar una textura independiente. En Bedrock puedes elegir entre aprovechar el espacio libre del atlas y añadir una franja.',
+      'Guarda el proyecto .bbmodel para conservar los controles de actualización. Exporta el modelo junto con sus texturas.',
       'Tools / Objetos → Easy Outline: exportar modelo + texturas reúne los recursos en un ZIP. En Generic Model incluye el .bbmodel y los PNG; es un paquete de recursos, no un addon instalable.',
       'Para una entidad Bedrock, usa Easy Outline: exportar entidad Bedrock y elige su JSON del resource pack. Se exporta una copia enlazada al modelo y a la textura, con el material de una sola cara. No se modifica el archivo que elegiste.',
       'En Minecraft, la silueta requiere un material que descarte caras traseras. Un material de doble cara puede tapar el modelo. La opción del editor no cambia el material de tu addon. Los motores de mods Java y sus formatos no se incluyen en esta versión.',
@@ -711,14 +900,36 @@ function openDialog() {
   if (!supported()) { help(); return; }
   clearPreview();
   const picked = selectedCubes();
-  const saved = picked.find(isSource)?.[META]?.options || Cube.all.find(isSource)?.[META]?.options;
-  const initial = {...sessionOptions, ...saved, scope: picked.length ? 'selection' : 'all', preview: true};
+  const scope = picked.length ? 'selection' : 'all';
+  const batches = new Map();
+  for (const c of Cube.all) {
+    for (const [id, options] of Object.entries(sourceBatches(c))) {
+      if (batches.has(id)) continue;
+      const colors = options.colorMode === 'gradient' ? `${options.gradientTop} → ${options.gradientBottom}` : options.color;
+      batches.set(id, {id, options, label: `Editar contorno ${batches.size + 1} · ${c.name} · ${colors} · ${options.thickness} u`});
+    }
+  }
+  const initial = {...sessionOptions, scope, editBatch: '', preview: true};
+  let outerThickness = 0;
+  for (const c of resolve(scope).sources) {
+    for (const options of Object.values(sourceBatches(c))) outerThickness = Math.max(outerThickness, options.thickness || 0);
+  }
+  if (outerThickness && initial.thickness <= outerThickness) {
+    initial.thickness = Math.min(8, Math.round((outerThickness + 0.1) * 1000) / 1000);
+    initial.preset = 'custom';
+  }
+  const textures = Texture.all.filter(t => !own(t));
+  const target = textures.find(t => t === Texture.selected) || textures.find(t => t.uuid === initial.targetTexture) || textures[0];
+  initial.targetTexture = target?.uuid || null;
+  let draft = initial;
   const isBedrock = Format.id === 'bedrock' || Format.id === 'bedrock_block';
   dialog = new Dialog({id: 'easy_outline_dialog', title: 'Easy Outline', width: 620, darken: false,
     cancel_on_click_outside: false,
-    buttons: ['Crear / actualizar', 'Cancelar'],
+    buttons: ['Aplicar', 'Cancelar'],
     component: {
-      data() { return {options: initial, count: 0, pieces: 0, faces: 0, cleaned: 0, problem: '', previewPaused: false,
+      data() { return {options: {...initial}, batches: [...batches.values()].map(({id, label}) => ({id, label})),
+        count: 0, pieces: 0, faces: 0, cleaned: 0, problem: '', previewPaused: false,
+        sharedAtlas: !!sharedAtlas(), textures: textures.map(t => ({id: t.uuid, name: t.name})),
         bedrock: isBedrock, bedrockEntity: Format.id === 'bedrock', generic: Format.id === 'free', showAdvanced: false, swatches: [
           {label: 'Nieve', color: '#ffffff'}, {label: 'Tinta', color: '#171923'},
           {label: 'Dorado', color: '#967342'}, {label: 'Menta', color: '#66e3c4'},
@@ -726,19 +937,31 @@ function openDialog() {
       mounted() { schedulePreview(this.options, this); },
       watch: {options: {deep: true, handler() { schedulePreview(this.options, this); }}},
       methods: {
+        chooseBatch(id) {
+          if (!this.options.editBatch) draft = {...this.options};
+          const saved = batches.get(id)?.options;
+          this.options = saved ? {...initial, ...saved, editBatch: id, preview: this.options.preview} : {...draft};
+          if (!textures.some(t => t.uuid === this.options.targetTexture)) this.options.targetTexture = target?.uuid || null;
+        },
         preset(name) { this.options.preset = name; this.options.thickness = presets[name]; },
         custom() { this.options.preset = 'custom'; },
         swapGradient() {
           [this.options.gradientTop, this.options.gradientBottom] =
             [this.options.gradientBottom, this.options.gradientTop];
         },
-        remove() { try { removeOutlines(this.options.scope); dialog.hide(); dialog = null; } catch (e) { error(e); } },
+        remove() {
+          if (!this.options.editBatch) return;
+          try { removeOutlines(this.options.editBatch); dialog.hide(); dialog = null; } catch (e) { error(e); }
+        },
         help() { help(); }
       },
       template: `<div class="eo-ui">
         <header class="eo-hero"><div class="eo-brand"><i class="material-icons">border_outer</i></div><h2>Easy Outline</h2></header>
-        <div class="eo-scope"><label for="eo-scope"><i class="material-icons">center_focus_strong</i> Aplicar a</label><select id="eo-scope" v-model="options.scope">
-          <option value="all">Todo el modelo visible</option><option value="selection">Selección y su contorno asociado</option></select></div>
+        <div class="eo-scope" v-if="batches.length"><label for="eo-batch">Contorno</label>
+          <select id="eo-batch" :value="options.editBatch" @change="chooseBatch($event.target.value)"><option value="">Crear otro contorno</option>
+            <option v-for="b in batches" :key="b.id" :value="b.id">{{b.label}}</option></select></div>
+        <div class="eo-scope" v-if="!options.editBatch"><label for="eo-scope"><i class="material-icons">center_focus_strong</i> Aplicar a</label><select id="eo-scope" v-model="options.scope">
+          <option value="all">Todo el modelo visible</option><option value="selection">Selección actual</option></select></div>
         <section class="eo-panel"><div class="eo-heading"><i class="material-icons">palette</i><div><h3>1. Color del contorno</h3><p>Elige un color para el modo sólido.</p></div></div>
           <div class="eo-color-layout" :class="{inactive: options.colorMode === 'gradient'}"><div class="eo-colors"><button v-for="s in swatches" :key="s.color" class="eo-swatch" :class="{active: options.colorMode !== 'gradient' && options.color.toLowerCase() === s.color}"
             :aria-pressed="options.colorMode !== 'gradient' && options.color.toLowerCase() === s.color" @click="options.color = s.color"><span :style="{background: s.color}"></span>{{s.label}}</button>
@@ -752,6 +975,11 @@ function openDialog() {
             <label>Arriba<div><input type="color" aria-label="Color superior del degradado" v-model="options.gradientTop"><input type="text" maxlength="7" aria-label="HEX superior" v-model="options.gradientTop" spellcheck="false"></div></label>
             <button class="eo-swap" title="Intercambiar colores" aria-label="Intercambiar colores" @click="swapGradient"><i class="material-icons">swap_vert</i></button>
             <label>Abajo<div><input type="color" aria-label="Color inferior del degradado" v-model="options.gradientBottom"><input type="text" maxlength="7" aria-label="HEX inferior" v-model="options.gradientBottom" spellcheck="false"></div></label></div></section>
+        <section class="eo-panel"><label class="eo-preview"><input type="checkbox" v-model="options.embedTexture">{{sharedAtlas ? 'Usar espacio libre en la textura de Bedrock' : 'Integrar el contorno en una textura existente'}}</label>
+          <div class="eo-scope eo-target" v-if="options.embedTexture && !sharedAtlas && textures.length"><label for="eo-target">Textura de destino</label>
+            <select id="eo-target" v-model="options.targetTexture"><option v-for="t in textures" :key="t.id" :value="t.id">{{t.name}}</option></select></div>
+          <p class="eo-format-note" v-if="sharedAtlas">El modelo y sus variantes comparten el atlas. Al desactivar esta opción, los colores nuevos se añaden en una franja al pie.</p>
+          <p class="eo-format-note" v-else-if="options.embedTexture && !textures.length">Al crear el contorno sin una textura de destino, se generará una textura independiente.</p></section>
         <section class="eo-panel"><div class="eo-heading"><i class="material-icons">tune</i><div><h3>3. Grosor del contorno</h3><p>Ajusta el grosor del borde según tu estilo.</p></div></div>
           <div class="eo-slider"><input type="range" min="0.025" max="1.5" step="0.025" v-model.number="options.thickness" @input="custom" aria-label="Grosor del contorno"><output>{{Number(options.thickness).toFixed(3)}} u</output></div>
           <div class="eo-presets eo-thickness"><button :class="{active: options.preset === 'fine'}" @click="preset('fine')">Fino <small>Discreto</small></button>
@@ -766,11 +994,11 @@ function openDialog() {
         <div class="eo-bottom"><label class="eo-preview"><input type="checkbox" v-model="options.preview"><span>Vista previa en el modelo</span></label>
           <button class="eo-disclosure" :aria-expanded="showAdvanced" @click="showAdvanced = !showAdvanced"><i class="material-icons">settings</i>Opciones adicionales<i class="material-icons">{{showAdvanced ? 'expand_less' : 'expand_more'}}</i></button></div>
         <div class="eo-advanced" v-if="showAdvanced"><label>Grosor exacto <input type="number" min="0.005" max="8" step="0.005" v-model.number="options.thickness" @input="custom"></label>
-          <button @click="help">Cómo funciona</button><button @click="remove">Quitar contorno</button></div>
+          <button @click="help">Cómo funciona</button><button v-if="options.editBatch" @click="remove">Quitar este contorno</button></div>
         <p class="eo-format-note" v-if="bedrockEntity">Para verlo en Minecraft, usa «Easy Outline: exportar entidad Bedrock» después de crear.</p>
         <p class="eo-format-note" v-else-if="bedrock">Bedrock Block: el material del bloque debe descartar las caras traseras.</p>
         <p class="eo-format-note" v-else-if="generic">Generic Model: guarda el .bbmodel; puedes exportar una copia con sus PNG.</p>
-        <p class="eo-format-note" v-else>Java Block/Item: exporta el modelo junto con la textura del contorno.</p>
+        <p class="eo-format-note" v-else>Java Block/Item: exporta el modelo junto con sus texturas.</p>
         <p class="eo-credit">Por Pavito</p>
       </div>`
     },
@@ -795,7 +1023,7 @@ function openDialog() {
   }
 }
 Plugin.register(ID, {
-  title: 'Easy Outline', author: 'Pavito', icon: 'icon.png', version: '1.0.8',
+  title: 'Easy Outline', author: 'Pavito', icon: 'icon.png', version: '1.1.1',
   description: 'Contornos automáticos con color sólido o degradado para Minecraft.',
   tags: ['Minecraft: Bedrock Edition', 'Minecraft: Java Edition'], variant: 'both', min_version: '5.0.0',
   onload() {
@@ -819,6 +1047,7 @@ Plugin.register(ID, {
       .eo-brand{width:58px;height:58px;flex:0 0 auto;display:grid;place-items:center;border-radius:16px;color:#56fff1;background:linear-gradient(140deg,#073b45,#071b2f);border:1px solid #82fff6;box-shadow:0 0 15px #08ffe9b6,inset 0 0 15px #22fbdd59}
       .eo-brand i{font-size:34px}.eo-hero h2{margin:0;color:#f7fbff;font-size:29px;line-height:1.02;letter-spacing:-.6px;text-shadow:0 2px 14px #001a33}
       .eo-scope{display:flex;align-items:center;gap:12px;padding:9px 12px;margin-bottom:13px;border:1px solid #7bd3ed73;border-radius:12px;background:#0c2a3ab8;box-shadow:inset 0 1px #ffffff22}.eo-scope label{display:flex;align-items:center;gap:6px;white-space:nowrap;color:#d8effb;font-size:11px;font-weight:700}.eo-scope i{font-size:17px;color:#57eadd}.eo-scope select{min-width:0;flex:1;background:#0a2034;border:1px solid #83cde57c;border-radius:8px;color:#f3f9ff;padding:6px 9px;outline-color:#5affea}
+      .eo-scope.eo-target{margin:9px 0 0}
       .eo-panel{padding:14px 16px;margin:0 0 12px;border:1px solid #88def0a8;border-radius:16px;background:linear-gradient(135deg,#0a2534bc,#1946688c 62%,#0b253bb8);box-shadow:inset 0 1px #ffffff3d,0 10px 22px #00111b30}
       .eo-heading{display:flex;align-items:center;gap:12px;margin-bottom:12px}.eo-heading>i{flex:0 0 30px;color:#4cf6e7;font-size:27px;filter:drop-shadow(0 0 6px #23ffe58c)}.eo-heading h3{margin:0;font-size:17px;line-height:1.15;color:#f3f7ff}.eo-heading p{margin:3px 0 0;color:#d3e9f5;font-size:11px}
       .eo-color-layout{display:grid;grid-template-columns:minmax(0,1fr) 176px;gap:10px}.eo-colors{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:4px;padding:5px;border:1px solid #69b5d054;border-radius:12px;background:#061d3090}
@@ -849,11 +1078,19 @@ Plugin.register(ID, {
     actions.push(new Action('easy_outline_export_entity', {name: 'Easy Outline: exportar entidad Bedrock', icon: 'inventory_2',
       condition: () => !!Project && Format.id === 'bedrock', click: exportBedrockEntity}));
     actions.forEach(action => MenuBar.addAction(action, 'tools'));
+    const merge = new Action('easy_outline_merge_textures', {name: 'Unir texturas', icon: 'texture',
+      description: 'Combinar las imágenes seleccionadas en un atlas y ajustar las UV del modelo',
+      condition: () => supported() && selectedTextures().length > 1,
+      click() { try { mergeTextures(); } catch (e) { error(e); } }});
+    actions.push(merge);
+    Texture.prototype.menu.addAction(merge, 1);
+    document.addEventListener('contextmenu', openSelectedTextureMenu, true);
     Blockbench.on('select_project', closeDialogOnProjectChange);
     Blockbench.on('close_project', closeDialogOnProjectChange);
     Blockbench.on('update_selection', refreshSelectionPreview);
   },
   onunload() {
+    document.removeEventListener('contextmenu', openSelectedTextureMenu, true);
     clearPreview();
     dialog?.hide(); dialog = null;
     actions.splice(0).forEach(a => a.delete());

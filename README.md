@@ -2,9 +2,27 @@
 
 # Easy Outline
 
-**Plugin de Blockbench · Por Pavito · Versión 1.0.8**
+**Plugin de Blockbench · Por Pavito · Versión 1.1.1**
 
 Crea contornos de color sólido o degradado para cubos de modelos Generic Model, Bedrock Entity, Bedrock Block y Java Block/Item. Elige el color, el grosor y el nivel de optimización; el plugin crea la geometría y las texturas automáticamente.
+
+## Varios contornos
+
+Al volver a abrir Easy Outline, **Crear otro contorno** permite añadir un borde al modelo o a la selección actual. Para ver dos franjas sobre los mismos cubos, usa colores y grosores distintos. El grosor se mide desde el cubo original.
+
+Para modificar un borde, elígelo en **Contorno** y pulsa **Aplicar**. Para eliminar solo ese borde, elige **Opciones adicionales → Quitar este contorno**.
+
+## Textura del contorno
+
+En Generic Model y Java, **Integrar el contorno en una textura existente** viene activado. Elige la **Textura de destino** y pulsa **Aplicar**. El plugin busca píxeles transparentes que ninguna cara utilice. Si necesita más espacio, amplía la textura. Desactiva la opción para generar el contorno en una textura independiente.
+
+En Bedrock, **Usar espacio libre en la textura de Bedrock** también viene activado. El plugin busca el mismo espacio libre en todas las variantes del modelo. Si desactivas la opción, añade los colores nuevos en una franja al pie del atlas.
+
+## Unir texturas
+
+En el panel **Texturas**, selecciona dos o más imágenes con **Ctrl + clic** (en macOS, **Cmd + clic**). Haz clic derecho sobre cualquiera de las seleccionadas y elige **Unir texturas**. Easy Outline crea una textura llamada `atlas.png` con los píxeles de cada imagen y ajusta las UV de las caras que las usaban, incluidas las de las mallas. Los cubos que usan UV por caja pasan a UV por cara cuando es necesario para colocar sus caras en el atlas.
+
+La operación combina las capas visibles de cada imagen. **Deshacer** restaura las texturas originales con sus capas y sus UV. La unión admite texturas estáticas con el mismo modo de renderizado. En modelos Bedrock Entity con caras, selecciona todas las variantes porque comparten las UV del modelo.
 
 ## Instalar desde URL
 
