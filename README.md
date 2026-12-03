@@ -2,7 +2,7 @@
 
 # Easy Outline
 
-**Plugin de Blockbench · Por Pavito · Versión 1.2.1**
+**Plugin de Blockbench · Por Pavito · Versión 1.3.0**
 
 Crea contornos de color sólido o degradado para cubos de modelos Generic Model, Bedrock Entity, Bedrock Block y Java Block/Item. Elige el color, el grosor y el nivel de optimización; el plugin crea la geometría y las texturas automáticamente.
 
@@ -15,6 +15,8 @@ Para modificar un borde, elígelo en **Contorno** y pulsa **Aplicar**. Para elim
 Despliega **Dirección** para elegir uno o varios lados. Por ejemplo, **Arriba (+Y)** y **Este (+X)** extienden el borde hacia arriba y hacia el lado positivo de X por el grosor indicado. Las direcciones siguen los ejes locales de cada cubo. **Todas** restaura el contorno uniforme.
 
 ## Textura del contorno
+
+En **Color → Degradado**, pulsa **Añadir color** por cada tono intermedio que quieras insertar entre **Arriba** y **Abajo**. Los tonos se distribuyen a distancias iguales. Puedes editar sus valores HEX, quitar un tono con **×** o invertir el orden del degradado con el botón de las flechas.
 
 En **Opciones adicionales** encontrarás la textura y el modo de geometría. En Generic Model y Java, **Integrar el contorno en una textura existente** viene activado. Elige la **Textura de destino** y pulsa **Aplicar**. El plugin busca píxeles transparentes que ninguna cara utilice. Si necesita más espacio, amplía la textura. Desactiva la opción para generar el contorno en una textura independiente.
 

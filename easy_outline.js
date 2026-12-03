@@ -1,4 +1,4 @@
-// Easy Outline 1.2.1 — Por Pavito — MIT — Archivo instalable. Generado con npm run build.
+// Easy Outline 1.3.0 — Por Pavito — MIT — Archivo instalable. Generado con npm run build.
 (function () {
 'use strict';
 /* Original implementation. Pure geometry: no Blockbench or DOM dependencies. */
@@ -112,7 +112,7 @@ function createOutlineEngine() {
   }
   return {plan, bounds, subtract, transformKey, directions: DIRECTIONS};
 }
-// Map one vertical two-color ramp across the whole generated outline.
+// Map one vertical color ramp across the whole generated outline.
 // Outline boxes have inverted dimensions, so their side-face UVs run bottom to top.
 function createGradientEngine() {
   const clamp = value => Math.max(0, Math.min(1, value));
@@ -183,7 +183,7 @@ const actions = [], properties = [];
 let style, dialog, preview, previewTimer;
 let hiddenMeshes = [];
 let sessionOptions = {preset: 'normal', thickness: 0.25, color: '#ffffff', colorMode: 'solid',
-  gradientTop: '#ffffff', gradientBottom: '#398dff', clean: false, embedTexture: true, sides: []};
+  gradientTop: '#ffffff', gradientMiddle: [], gradientBottom: '#398dff', clean: false, embedTexture: true, sides: []};
 const sideLabels = {west: 'Oeste (−X)', east: 'Este (+X)', down: 'Abajo (−Y)', up: 'Arriba (+Y)',
   north: 'Norte (−Z)', south: 'Sur (+Z)'};
 const presets = {fine: 0.10, normal: 0.25, bold: 0.5};
@@ -236,22 +236,26 @@ function snapshot(c) {
     rescale: c.rescale, parent: c.parent?.uuid || 'root',
     faces: Object.fromEntries(Object.entries(c.faces).map(([key, face]) => [key, face.texture !== null]))};
 }
+function gradientColors(options) {
+  return [options.gradientTop, ...(options.gradientMiddle || []), options.gradientBottom];
+}
 function getOptions(data) {
   const color = typeof data.color === 'string' ? data.color : data.color?.toHexString?.();
   const gradientTop = typeof data.gradientTop === 'string' ? data.gradientTop : data.gradientTop?.toHexString?.();
   const gradientBottom = typeof data.gradientBottom === 'string' ? data.gradientBottom : data.gradientBottom?.toHexString?.();
+  const gradientMiddle = Array.isArray(data.gradientMiddle) ? data.gradientMiddle.map(c => String(c).toLowerCase()) : [];
   const colorMode = data.colorMode === 'gradient' ? 'gradient' : 'solid';
   if (colorMode === 'solid' && !/^#[0-9a-f]{6}$/i.test(color || '')) {
     throw new Error('Elige un color válido de seis dígitos, por ejemplo #ffffff.');
   }
-  if (colorMode === 'gradient' && (!/^#[0-9a-f]{6}$/i.test(gradientTop || '') || !/^#[0-9a-f]{6}$/i.test(gradientBottom || ''))) {
-    throw new Error('El degradado necesita dos colores HEX válidos de seis dígitos.');
+  if (colorMode === 'gradient' && [gradientTop, ...gradientMiddle, gradientBottom].some(c => !/^#[0-9a-f]{6}$/i.test(c))) {
+    throw new Error('Cada color del degradado necesita un HEX de seis dígitos, por ejemplo #398dff.');
   }
   return {scope: data.scope === 'selection' ? 'selection' : 'all',
     sides: Object.keys(sideLabels).filter(side => Array.isArray(data.sides) && data.sides.includes(side)),
     color: /^#[0-9a-f]{6}$/i.test(color || '') ? color.toLowerCase() : '#ffffff',
     embedTexture: data.embedTexture !== false, targetTexture: data.targetTexture || null,
-    colorMode, gradientTop: (gradientTop || '#ffffff').toLowerCase(), gradientBottom: (gradientBottom || '#398dff').toLowerCase(),
+    colorMode, gradientMiddle, gradientTop: (gradientTop || '#ffffff').toLowerCase(), gradientBottom: (gradientBottom || '#398dff').toLowerCase(),
     thickness: Number(data.thickness), clean: !!data.clean, preset: data.preset || 'custom'};
 }
 function prepare(data) {
@@ -270,6 +274,7 @@ function clearPreview() {
   if (preview) {
     preview.parent?.remove(preview);
     preview.traverse(obj => { if (obj.geometry) obj.geometry.dispose(); });
+    preview.userData.material?.map?.dispose();
     preview.userData.material?.dispose();
     preview = null;
   }
@@ -281,8 +286,16 @@ function showPreview(data) {
   const result = prepare(data);
   if (result.plan.pieces.length > 2500) return {...result, pausedPreview: true};
   const gradient = result.options.colorMode === 'gradient';
-  const material = new THREE.MeshBasicMaterial({color: gradient ? '#ffffff' : result.options.color,
-    vertexColors: gradient, side: THREE.FrontSide});
+  const material = new THREE.MeshBasicMaterial({color: gradient ? '#ffffff' : result.options.color, side: THREE.FrontSide});
+  if (gradient) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 4; canvas.height = 68;
+    drawGradient(canvas.getContext('2d'), 0, 0, 4, 68, gradientColors(result.options));
+    material.map = new THREE.CanvasTexture(canvas);
+    material.map.colorSpace = THREE.SRGBColorSpace;
+    material.map.magFilter = material.map.minFilter = THREE.NearestFilter;
+    material.map.generateMipmaps = false;
+  }
   preview = new THREE.Group();
   preview.name = 'easy_outline_preview';
   preview.userData.material = material;
@@ -291,8 +304,6 @@ function showPreview(data) {
   const sceneInverse = new THREE.Matrix4().copy(Canvas.scene.matrixWorld).invert();
   const sources = new Map(result.sources.map(c => [c.uuid, c]));
   const range = gradient ? gradientEngine.extent(result.plan.pieces) : null;
-  const topColor = gradient ? new THREE.Color(result.options.gradientTop) : null;
-  const bottomColor = gradient ? new THREE.Color(result.options.gradientBottom) : null;
   const faceOrder = ['east', 'west', 'up', 'down', 'south', 'north'];
   for (const piece of result.plan.pieces) {
     const source = sources.get(piece.source);
@@ -300,13 +311,10 @@ function showPreview(data) {
     geometry.translate(...piece.from.map((v, a) => (v + piece.to[a]) / 2 - source.origin[a]));
     if (gradient) {
       const position = geometry.attributes.position;
-      const colors = new Float32Array(position.count * 3);
       for (let i = 0; i < position.count; i++) {
         const t = gradientEngine.factor(position.getY(i) + source.origin[1], range);
-        const color = topColor.clone().lerp(bottomColor, t);
-        colors.set([color.r, color.g, color.b], i * 3);
+        geometry.attributes.uv.setXY(i, 0.5, 1 - (2 + 64 * t) / 68);
       }
-      geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
     }
     const indices = [];
     geometry.groups.forEach((group, i) => {
@@ -373,15 +381,14 @@ function getAtlasTextures(options) {
   }
   return textures;
 }
-function drawGradient(ctx, x, y, width, height, top, bottom) {
+function drawGradient(ctx, x, y, width, height, colors) {
   const ramp = ctx.createLinearGradient(0, y + 2, 0, y + height - 2);
-  ramp.addColorStop(0, top);
-  ramp.addColorStop(1, bottom);
+  colors.forEach((color, i) => ramp.addColorStop(i / (colors.length - 1), color));
   ctx.fillStyle = ramp;
   ctx.fillRect(x, y, width, height);
 }
 function prepareSeparatePaint(options) {
-  const {color, gradientTop: top, gradientBottom: bottom} = options;
+  const {color} = options;
   if (options.colorMode !== 'gradient') {
     const existing = Texture.all.find(t => own(t) && t[META].color === color);
     if (existing) return {kind: 'existing', texture: existing, uv: [4, 4, 12, 12]};
@@ -390,16 +397,19 @@ function prepareSeparatePaint(options) {
     const ctx = canvas.getContext('2d'); ctx.fillStyle = color; ctx.fillRect(0, 0, 16, 16);
     return {kind: 'new', data: canvas.toDataURL(), color, uv: [4, 4, 12, 12]};
   }
-  const key = top + ':' + bottom;
+  const colors = gradientColors(options);
+  const key = colors.join(':');
   const existing = Texture.all.find(t => own(t) && t[META].color === key &&
     t.width === 64 && t.height === 64 && !(t.frameCount > 1));
-  if (existing) return {kind: 'existing', texture: existing, uv: [4, 0.5, 12, 15.5], gradient: true};
+  const w = existing?.getUVWidth() || Project.texture_width, h = existing?.getUVHeight() || Project.texture_height;
+  const uv = [w / 4, h / 32, 3 * w / 4, 31 * h / 32];
+  if (existing) return {kind: 'existing', texture: existing, uv, gradient: true};
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 64;
-  drawGradient(canvas.getContext('2d'), 0, 0, 64, 64, top, bottom);
+  drawGradient(canvas.getContext('2d'), 0, 0, 64, 64, colors);
+  const suffix = colors.length === 2 ? colors.map(c => c.slice(1)).join('_') : `${colors.length}col_${guid()}`;
   return {kind: 'new', data: canvas.toDataURL(), color: key,
-    name: `easy_outline_gradient_${top.slice(1)}_${bottom.slice(1)}.png`,
-    uv: [4, 0.5, 12, 15.5], gradient: true};
+    name: `easy_outline_gradient_${suffix}.png`, uv, gradient: true};
 }
 // A transparent texel can still belong to a face (holes, cutouts or hidden
 // parts). Mask face bounds as well as painted pixels before looking for space.
@@ -438,9 +448,10 @@ function prepareAtlas(options, textures) {
   const swatch = document.createElement('canvas');
   swatch.width = 4;
   swatch.height = gradient ? 68 : 4;
-  const key = gradient ? `${options.gradientTop}:${options.gradientBottom}` : options.color;
+  const colors = gradient ? gradientColors(options) : [];
+  const key = gradient ? colors.join(':') : options.color;
   const ctx = swatch.getContext('2d');
-  if (gradient) drawGradient(ctx, 0, 0, 4, swatch.height, options.gradientTop, options.gradientBottom);
+  if (gradient) drawGradient(ctx, 0, 0, 4, swatch.height, colors);
   else { ctx.fillStyle = options.color; ctx.fillRect(0, 0, 4, 4); }
 
   // Store positions in pixels so existing slots survive subsequent atlas growth.
@@ -890,7 +901,7 @@ function help() {
     lines: [
       '1. Abre un modelo Generic Model, Bedrock Entity, Bedrock Block o Java Block/Item con su textura.',
       '2. Ve a Tools / Objetos → Easy Outline. Elige Nieve, Tinta, Dorado o un color personalizado.',
-      '3. Para un degradado, activa Degradado y elige los colores de arriba y abajo. En Dirección, elige hacia qué lados crecerá el borde. Ajusta el grosor y pulsa Aplicar.',
+      '3. En Degradado, elige los colores de arriba y abajo. Usa Añadir color para insertar tonos intermedios. En Dirección, elige hacia qué lados crecerá el borde. Ajusta el grosor y pulsa Aplicar.',
       'Cada vez que abres Easy Outline se propone un contorno nuevo. Para modificar uno existente, elígelo en Contorno. También puedes quitar ese contorno desde Opciones adicionales. Ctrl+Z deshace la operación.',
       'El modo Ligero crea una pieza por cubo original. Puedes elegirlo al editar un contorno para reducir su número de piezas.',
       'El modo Uniones limpias recorta superficies interiores entre cubos alineados del mismo hueso y puede crear más piezas. No une huesos independientes ni rotaciones distintas. El borde sigue el volumen del cubo, no los píxeles transparentes de su textura.',
@@ -913,11 +924,11 @@ function openDialog() {
   for (const c of Cube.all) {
     for (const [id, options] of Object.entries(sourceBatches(c))) {
       if (batches.has(id)) continue;
-      const colors = options.colorMode === 'gradient' ? `${options.gradientTop} → ${options.gradientBottom}` : options.color;
+      const colors = options.colorMode === 'gradient' ? gradientColors(options).join(' → ') : options.color;
       batches.set(id, {id, options, label: `Editar contorno ${batches.size + 1} · ${c.name} · ${colors} · ${options.thickness} u`});
     }
   }
-  const initial = {...sessionOptions, scope, editBatch: '', preview: true};
+  const initial = {...sessionOptions, gradientMiddle: sessionOptions.gradientMiddle.slice(), scope, editBatch: '', preview: true};
   let outerThickness = 0;
   for (const c of resolve(scope).sources) {
     for (const options of Object.values(sourceBatches(c))) outerThickness = Math.max(outerThickness, options.thickness || 0);
@@ -942,12 +953,16 @@ function openDialog() {
           {label: 'Dorado', color: '#967342'}, {label: 'Menta', color: '#66e3c4'},
           {label: 'Rosa', color: '#ec8cdb'}]}; },
       mounted() { schedulePreview(this.options, this); },
+      computed: {
+        rampStyle() { return {background: `linear-gradient(to bottom, ${gradientColors(this.options).join(', ')})`}; }
+      },
       watch: {options: {deep: true, handler() { schedulePreview(this.options, this); }}},
       methods: {
         chooseBatch(id) {
           if (!this.options.editBatch) draft = {...this.options};
           const saved = batches.get(id)?.options;
-          this.options = saved ? {...initial, ...saved, sides: saved.sides || [], editBatch: id, preview: this.options.preview} : {...draft};
+          this.options = saved ? {...initial, ...saved, sides: saved.sides || [], gradientMiddle: (saved.gradientMiddle || []).slice(),
+            editBatch: id, preview: this.options.preview} : {...draft};
           if (!textures.some(t => t.uuid === this.options.targetTexture)) this.options.targetTexture = target?.uuid || null;
         },
         toggleSide(side) {
@@ -957,9 +972,15 @@ function openDialog() {
         },
         preset(name) { this.options.preset = name; this.options.thickness = presets[name]; },
         custom() { this.options.preset = 'custom'; },
+        addGradientColor() {
+          const colors = gradientColors(this.options);
+          const swatch = this.swatches.find(s => !colors.includes(s.color));
+          this.options.gradientMiddle.push(swatch?.color || '#808080');
+        },
         swapGradient() {
           [this.options.gradientTop, this.options.gradientBottom] =
             [this.options.gradientBottom, this.options.gradientTop];
+          this.options.gradientMiddle.reverse();
         },
         remove() {
           if (!this.options.editBatch) return;
@@ -991,12 +1012,19 @@ function openDialog() {
               <input id="eo-hex" type="text" aria-label="Código HEX" maxlength="7" spellcheck="false" v-model="options.color"></div>
           </div>
           <div v-else class="eo-gradient">
-            <span class="eo-ramp" :style="{background: 'linear-gradient(to bottom,' + options.gradientTop + ',' + options.gradientBottom + ')'}" aria-hidden="true"></span>
-            <label for="eo-top">Arriba</label><div class="eo-picker"><input type="color" aria-label="Color superior" v-model="options.gradientTop">
-              <input id="eo-top" type="text" maxlength="7" spellcheck="false" v-model="options.gradientTop"></div>
-            <button class="eo-swap" title="Intercambiar colores" aria-label="Intercambiar colores" @click="swapGradient"><i class="material-icons" aria-hidden="true">swap_vert</i></button>
-            <label for="eo-bottom">Abajo</label><div class="eo-picker"><input type="color" aria-label="Color inferior" v-model="options.gradientBottom">
-              <input id="eo-bottom" type="text" maxlength="7" spellcheck="false" v-model="options.gradientBottom"></div>
+            <span class="eo-ramp" :style="rampStyle" aria-hidden="true"></span>
+            <div class="eo-stops">
+              <div class="eo-stop"><label for="eo-top">Arriba</label><div class="eo-picker"><input type="color" aria-label="Color superior" v-model="options.gradientTop">
+                <input id="eo-top" type="text" maxlength="7" spellcheck="false" v-model="options.gradientTop"></div></div>
+              <div class="eo-stop" v-for="(color, i) in options.gradientMiddle" :key="i"><label :for="'eo-mid-' + i">Intermedio {{i + 1}}</label>
+                <div class="eo-picker"><input type="color" :aria-label="'Color intermedio ' + (i + 1)" v-model="options.gradientMiddle[i]">
+                  <input :id="'eo-mid-' + i" type="text" maxlength="7" spellcheck="false" v-model="options.gradientMiddle[i]"></div>
+                <button :aria-label="'Quitar color intermedio ' + (i + 1)" title="Quitar color" @click="options.gradientMiddle.splice(i, 1)">×</button></div>
+              <div class="eo-stop"><label for="eo-bottom">Abajo</label><div class="eo-picker"><input type="color" aria-label="Color inferior" v-model="options.gradientBottom">
+                <input id="eo-bottom" type="text" maxlength="7" spellcheck="false" v-model="options.gradientBottom"></div></div>
+            </div>
+            <div class="eo-gradient-actions"><button @click="addGradientColor">Añadir color</button>
+              <button title="Invertir el orden de los colores" aria-label="Intercambiar colores" @click="swapGradient"><i class="material-icons" aria-hidden="true">swap_vert</i></button></div>
           </div>
         </section>
 
@@ -1056,7 +1084,7 @@ function openDialog() {
   }
 }
 Plugin.register(ID, {
-  title: 'Easy Outline', author: 'Pavito', icon: 'icon.png', version: '1.2.1',
+  title: 'Easy Outline', author: 'Pavito', icon: 'icon.png', version: '1.3.0',
   description: 'Contornos automáticos con color sólido o degradado para Minecraft.',
   tags: ['Minecraft: Bedrock Edition', 'Minecraft: Java Edition'], variant: 'both', min_version: '5.0.0',
   onload() {
@@ -1092,10 +1120,12 @@ Plugin.register(ID, {
       .eo-picker input[type=color] {width:26px; height:24px; padding:0; background:transparent; cursor:pointer}
       .eo-picker input[type=text], .eo-measure input {padding:2px 3px; border:0; background:transparent; font-variant-numeric:tabular-nums}
       .eo-picker input[type=text] {width:8ch; text-transform:uppercase}
-      .eo-gradient {display:grid; grid-template-columns:8px auto max-content 32px; justify-content:start; align-items:center; gap:6px 10px}
-      .eo-ramp {grid-row:1 / 3; align-self:stretch; border-radius:3px}
-      .eo-swap {grid-column:4; grid-row:1 / 3}
-      .eo-swap i {font-size:17px; vertical-align:middle}
+      .eo-gradient {display:grid; grid-template-columns:8px minmax(0,1fr); gap:8px 10px}
+      .eo-ramp {border-radius:3px}
+      .eo-stops {display:grid; gap:6px}
+      .eo-stop {display:grid; grid-template-columns:6.5em max-content 28px; gap:6px; align-items:center}
+      .eo-gradient-actions {grid-column:2; display:flex; gap:6px}
+      .eo-gradient-actions i {font-size:17px; vertical-align:middle}
       .eo-measure input {width:8ch; text-align:right}
       .eo-range {display:block; width:100%; margin:7px 0}
       .eo-presets button {flex:1}
